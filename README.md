@@ -3,8 +3,8 @@
 **Turns MTG FCI Level-1c chunk files into georeferenced RGB composites and calibrated channels, fast with Rust.**
 
 <p align="center">
-  <img src="https://github.com/user-attachments/assets/da86d13b-d5f7-4c43-ae1a-65ab0da1db50" width="300" alt="gif1">
-   <img src="https://github.com/user-attachments/assets/2ab23c6e-d9cf-4f8f-a13d-b90a1fb3444b" width="300" alt="gif1">  
+  <img src="https://github.com/user-attachments/assets/72847011-0576-45b9-a1e4-88f71ceafe28" width="300" alt="gif1">
+   <img src="https://github.com/user-attachments/assets/297200ce-7669-4d52-9314-d52342875115" width="300" alt="gif1">  
 </p>
 <p align="center">
    <img src="https://raw.githubusercontent.com/mixstam1821/fcirgb/main/assets/Screenshot_20261209_154341.png" width="600" alt="gif1">
