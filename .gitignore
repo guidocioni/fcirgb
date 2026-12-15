@@ -1,0 +1,13 @@
+/target
+__pycache__/
+.pytest_cache/
+*.pyc
+.venv/
+demo/
+fcirgb_out/
+# Python module (maturin)
+*.so
+*.pyd
+/python/fcirgb/_fcirgb*.so
+/dist/
+*.egg-info/

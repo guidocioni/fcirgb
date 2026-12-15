@@ -1,0 +1,52 @@
+# Python package `fcirgb`: the Rust engine as a native extension module (PyO3), built by maturin.
+#
+#   pip install maturin
+#   maturin develop                  # build + install into the active virtualenv (no --release!)
+#   maturin build --release          # build a wheel into target/wheels/
+#   pip install .                    # build + install like any other package
+#
+# The `fcirgb` command line tool is still built with plain cargo; nothing here changes that.
+# Full guide: docs/PYTHON.md
+
+[build-system]
+requires = ["maturin>=1.7,<2"]
+build-backend = "maturin"
+
+[project]
+name = "fcirgb"
+dynamic = ["version"]          # taken from Cargo.toml
+description = "MTG FCI L1C chunk files -> georeferenced RGB composites and calibrated channels (fast Rust engine)"
+readme = "README.md"
+license = { text = "MIT" }
+authors = [{ name = "Michael Stamatis" }]
+requires-python = ">=3.9"
+dependencies = ["numpy>=1.21"]
+keywords = ["meteosat", "mtg", "fci", "satellite", "netcdf", "remote-sensing"]
+classifiers = [
+    "Programming Language :: Rust",
+    "Programming Language :: Python :: 3",
+    "Programming Language :: Python :: Implementation :: CPython",
+    "License :: OSI Approved :: MIT License",
+    "Operating System :: POSIX :: Linux",
+    "Operating System :: MacOS",
+    "Topic :: Scientific/Engineering :: Atmospheric Science",
+    "Topic :: Scientific/Engineering :: GIS",
+]
+
+[project.optional-dependencies]
+xarray = ["xarray"]
+test = ["pytest", "netCDF4", "pyproj", "pillow", "rasterio"]
+
+[project.urls]
+Repository = "https://github.com/mixstam1821/fcirgb"
+Documentation = "https://github.com/mixstam1821/fcirgb/blob/main/docs/PYTHON.md"
+
+[project.scripts]
+# `pip install fcirgb` also gives you the `fcirgb` command (same code as the Rust binary).
+fcirgb = "fcirgb:main"
+
+[tool.maturin]
+python-source = "python"                 # the pure-Python part lives in python/fcirgb/
+module-name = "fcirgb._fcirgb"           # the compiled part is fcirgb/_fcirgb.*.so
+features = ["python"]                    # --features on the command line REPLACES this: add "python"
+profile = "release-python"               # = release, but panics become Python exceptions

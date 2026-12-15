@@ -1,0 +1,3 @@
+benchmarks/** linguist-detectable=false
+tests/** linguist-detectable=false
+tools/** linguist-detectable=false

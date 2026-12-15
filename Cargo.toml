@@ -1,0 +1,52 @@
+[package]
+name = "fcirgb"
+version = "0.7.0"
+edition = "2021"
+rust-version = "1.85"
+description = "Fast Rust engine: MTG FCI L1C chunk files -> georeferenced Web-Mercator RGB composite PNGs"
+license = "MIT"
+readme = "README.md"
+repository = "https://github.com/mixstam1821/fcirgb"
+keywords = ["meteosat", "mtg", "fci", "satellite", "netcdf"]
+categories = ["command-line-utilities", "science"]
+
+[lib]
+# rlib: used by the `fcirgb` binary (src/main.rs).
+# cdylib: the Python extension module that maturin builds with `--features python`.
+crate-type = ["rlib", "cdylib"]
+
+[[bin]]
+name = "fcirgb"
+path = "src/main.rs"
+
+[features]
+# Build HDF5 from source and link it statically (needs cmake + a C compiler; slow first build, no system libhdf5 needed).
+static = ["hdf5-metno-sys/static", "hdf5-metno-sys/zlib"]
+# Python bindings (src/python.rs). Turned on by maturin through pyproject.toml; plain `cargo build`
+# does not need Python at all. Wheels without a system HDF5: `maturin build --features python,static`
+# (features given on the command line replace the pyproject.toml list, so name `python` too).
+python = ["dep:pyo3", "dep:numpy", "pyo3/extension-module"]
+
+[dependencies]
+hdf5-metno-sys = "0.12"   # finds and links libhdf5 (pkg-config / HDF5_DIR, or built from source with --features static)
+libdeflater = "1"
+png = "0.17"
+rayon = "1"
+font8x8 = { version = "0.3", default-features = false }   # label font
+gif = "0.14"                                               # --gif
+serde_json = "1"                                           # --lines FILE.geojson
+# Python bindings, only with `--features python`. abi3: one wheel works on every CPython >= 3.9.
+pyo3 = { version = "0.30", optional = true, features = ["abi3-py39"] }
+numpy = { version = "0.30", optional = true }
+
+[profile.release]
+opt-level = 3
+lto = "fat"
+codegen-units = 1
+panic = "abort"
+
+# The Python module is built with this profile (pyproject.toml: [tool.maturin] profile).
+# Same as release, but a Rust panic becomes a Python exception instead of killing the interpreter.
+[profile.release-python]
+inherits = "release"
+panic = "unwind"

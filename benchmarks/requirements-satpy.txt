@@ -1,0 +1,9 @@
+# Python rendering engine (default engine / fallback for true_color and snow)
+-r requirements.txt
+satpy>=0.50
+pyresample>=1.28
+pyproj>=3.6
+dask[array]>=2023.1
+xarray>=2023.1
+netCDF4>=1.6
+h5netcdf>=1.2

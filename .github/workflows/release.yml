@@ -1,0 +1,30 @@
+# Draft: NOT yet run. Push a tag like v0.2.0 to build static binaries and attach them to a GitHub release.
+# Static HDF5 means users need no libhdf5. If a runner lacks cmake, add a step to install it.
+name: release
+on:
+  push:
+    tags: ["v*"]
+permissions:
+  contents: write
+jobs:
+  build:
+    strategy:
+      matrix:
+        include:
+          - { os: ubuntu-latest, target: linux-x86_64 }
+          - { os: macos-latest,  target: macos-arm64 }
+    runs-on: ${{ matrix.os }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: dtolnay/rust-toolchain@stable
+      - uses: Swatinem/rust-cache@v2
+      - run: cargo build --release --features static
+      - name: Package
+        run: |
+          mkdir dist
+          cp target/release/fcirgb dist/
+          cp README.md LICENSE dist/
+          tar -C dist -czf fcirgb-${{ github.ref_name }}-${{ matrix.target }}.tar.gz .
+      - uses: softprops/action-gh-release@v2
+        with:
+          files: fcirgb-*.tar.gz

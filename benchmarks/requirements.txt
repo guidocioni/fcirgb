@@ -1,0 +1,6 @@
+# Core: enough for --no-download --use-fcirgb (no satpy needed)
+numpy>=1.24
+pillow>=10.0
+python-dotenv>=1.0
+# Downloading from the EUMETSAT Data Store
+eumdac>=3.0

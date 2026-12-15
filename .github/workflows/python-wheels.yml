@@ -1,0 +1,98 @@
+# Draft: NOT yet run. Builds the Python wheels (PyO3 module, see docs/PYTHON.md) and, for a tag,
+# publishes them to PyPI.
+#
+# * HDF5 is built from source and linked statically (--features python,static), so `pip install fcirgb`
+#   needs no libhdf5 on the user's machine. That needs cmake, which the manylinux images have.
+# * abi3: one wheel per platform covers every CPython >= 3.9.
+# * The reader uses pread() (Unix), so there are no Windows wheels.
+# * Publishing uses PyPI "trusted publishing": on pypi.org add this repository + workflow
+#   (python-wheels.yml) + environment "pypi" as a trusted publisher once; no token needed.
+name: python-wheels
+on:
+  push:
+    tags: ["v*"]
+  workflow_dispatch:
+permissions:
+  contents: read
+jobs:
+  linux:
+    strategy:
+      matrix:
+        include:
+          - { runner: ubuntu-latest,    target: x86_64 }
+          - { runner: ubuntu-24.04-arm, target: aarch64 }
+    runs-on: ${{ matrix.runner }}
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          target: ${{ matrix.target }}
+          manylinux: "2_28"
+          # No --release: the profile comes from pyproject.toml (release-python).
+          args: --out dist --features python,static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-linux-${{ matrix.target }}
+          path: dist
+
+  macos:
+    runs-on: macos-latest   # Apple silicon
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: PyO3/maturin-action@v1
+        with:
+          args: --out dist --features python,static
+      - uses: actions/upload-artifact@v4
+        with:
+          name: wheels-macos-arm64
+          path: dist
+
+  sdist:
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: PyO3/maturin-action@v1
+        with:
+          command: sdist
+          args: --out dist
+      - uses: actions/upload-artifact@v4
+        with:
+          name: sdist
+          path: dist
+
+  test:
+    needs: [linux]
+    runs-on: ubuntu-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-python@v5
+        with:
+          python-version: "3.12"
+      - uses: actions/download-artifact@v4
+        with:
+          name: wheels-linux-x86_64
+          path: dist
+      # The wheel must work without any system HDF5.
+      - run: pip install dist/*.whl -r requirements-dev.txt
+      - run: python -c "import fcirgb; print(fcirgb.__version__)"
+      # The CLI comparisons use the `fcirgb` command the wheel installs (same code as the binary).
+      - run: FCIRGB_BIN="$(which fcirgb)" pytest -q tests/test_python.py
+
+  publish:
+    if: startsWith(github.ref, 'refs/tags/v')
+    needs: [linux, macos, sdist, test]
+    runs-on: ubuntu-latest
+    environment: pypi
+    permissions:
+      id-token: write
+    steps:
+      - uses: actions/download-artifact@v4
+        with:
+          path: dist
+          merge-multiple: true
+      - uses: pypa/gh-action-pypi-publish@release/v1
+        with:
+          packages-dir: dist

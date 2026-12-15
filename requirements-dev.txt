@@ -1,0 +1,7 @@
+numpy
+pillow
+netCDF4
+pyproj
+pytest
+rasterio   # GeoTIFF / world-file tests (read back with GDAL)
+pvlib      # independent sun position for the --sunz test
