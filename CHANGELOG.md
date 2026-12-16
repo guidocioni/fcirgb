@@ -1,6 +1,7 @@
 # Changelog
 
 ## Unreleased
+* Fork additions for reproducing satpy's FCI layers (docs/BETTER_FORECAST_FORK.md): `--sun-offset`, `--sun-ref nominal|start`, `--sunz-reduce`, `--rayleigh` with `--sat-pos` (satpy's `rayleigh_corrected` from the pyspectral table), recipes `hrv_clouds`, `day_night`, `ir_sandwich`; the sun position now follows pyorbital (the NOAA series was up to 0.5 degree off); `tools/make_ir_palette.py`, `tools/make_rayleigh_table.py` regenerate the two embedded tables.
 * Python module (PyO3, built with maturin): `fcirgb.render()` returns composites and calibrated channels as NumPy arrays with their georeferencing (`Scene`, `Product`, `GridInfo` with `lonlat()` / `rowcol()` / `to_xarray()`); `render_to_files()` writes files exactly like the CLI; `iter_render()`, `find_slots()`, `recipes()`, `info()`, vectorised `lonlat_to_scan()` / `scan_to_lonlat()`; `pip install` also installs the `fcirgb` command. GIL released, no array copies, abi3 wheels (CPython >= 3.9). See docs/PYTHON.md.
 * Code split into a library (`src/lib.rs`) and a thin binary (`src/main.rs`); `run_render` split into reusable parts shared with Python. CLI output byte-identical.
 * `--threads` uses a private thread pool instead of the global one.
