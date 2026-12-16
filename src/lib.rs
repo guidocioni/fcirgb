@@ -670,6 +670,8 @@ const RECIPES: &[Recipe] = &[
         comps: [c(Ch("ir_38"), 273.0, 333.0, 0.4), c(Ch("nir_22"), 0.0, 100.0, 1.0), c(Ch("nir_16"), 0.0, 75.0, 1.0)] },
     Recipe { name: "snow", desc: "Snow RGB: R=VIS0.8, G=NIR1.6, B=IR3.8 proxy (daytime only)", daytime: true,
         comps: [c(Ch("vis_08"), 0.0, 100.0, 1.7), c(Ch("nir_16"), 0.0, 70.0, 1.7), c(Expr::Func(Func::SnowBlue, "ir_38"), 0.0, 30.0, 1.7)] },
+    Recipe { name: "hrv_clouds", desc: "HRV clouds (satpy): R=G=VIS0.6, B=IR10.5 inverted (daytime only; use --sunz --sun-ref nominal --sun-offset 0 for satpy's sunz_corrected)", daytime: true,
+        comps: [c(Ch("vis_06"), 0.0, 100.0, 1.0), c(Ch("vis_06"), 0.0, 100.0, 1.0), c(Ch("ir_105"), 323.0, 203.0, 1.0)] },
     Recipe { name: "true_color", desc: "True colour: R=VIS0.6, G=VIS0.5+15% VIS0.8, B=VIS0.4 (daytime only)", daytime: true,
         comps: [c(Expr::Func(Func::TcRed, "vis_06"), 0.0, 1.0, 1.0), c(Expr::Func(Func::TcGreen, "vis_05"), 0.0, 1.0, 1.0), c(Expr::Func(Func::TcBlue, "vis_04"), 0.0, 1.0, 1.0)] },
 ];
@@ -677,6 +679,109 @@ const RECIPES: &[Recipe] = &[
 fn find_recipe(name: &str) -> Option<&'static Recipe> {
     let n = norm_name(name);
     RECIPES.iter().find(|r| r.name == n)
+}
+
+// ---------------------------------------------------------------------------
+// Special composites: not stretched channels, but a per-pixel formula of several channels and the sun
+// (the layers of the better_forecast app that satpy's composites and our own formulas made)
+// ---------------------------------------------------------------------------
+#[derive(Clone, Copy, PartialEq)]
+enum Special {
+    DayNight,
+    IrSandwich,
+}
+struct SpecialDef {
+    name: &'static str,
+    desc: &'static str,
+    special: Special,
+    /// The channels in the order eval reads them (vis_06, ir_105, [ir_38]).
+    channels: &'static [&'static str],
+}
+const SPECIALS: &[SpecialDef] = &[
+    SpecialDef {
+        name: "day_night",
+        desc: "Day/night: VIS0.6 sun-corrected with cold cloud in blue by day, IR10.5 navy-to-white with low cloud (IR10.5-IR3.8) by night; blended by solar zenith 80-95 (needs the sun)",
+        special: Special::DayNight,
+        channels: &["vis_06", "ir_105", "ir_38"],
+    },
+    SpecialDef {
+        name: "ir_sandwich",
+        desc: "IR sandwich as satpy's ir_sandwich_with_night_colorized_ir_clouds: coloured IR10.5 times sun-corrected VIS0.6 by day, the coloured IR alone by night; blended by solar zenith 78-88 (needs the sun)",
+        special: Special::IrSandwich,
+        channels: &["vis_06", "ir_105"],
+    },
+];
+fn find_special(name: &str) -> Option<&'static SpecialDef> {
+    let n = norm_name(name);
+    SPECIALS.iter().find(|s| s.name == n)
+}
+
+/// satpy's `colorized_ir_clouds` (spectral 193-253 K, greys 253-303 K): linear table of 3201 RGB triples (f32, little endian,
+/// 0..1) for 170.00 .. 330.00 K in 0.05 K steps, sampled from satpy's own enhancement (research/experiments/make_ir_palette.py).
+const IR_PALETTE: &[u8] = include_bytes!("ir_palette.bin");
+const IR_PALETTE_BT0: f32 = 170.0;
+const IR_PALETTE_STEP: f32 = 0.05;
+fn ir_palette(bt: f32) -> [f32; 3] {
+    static TABLE: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    let t = TABLE.get_or_init(|| IR_PALETTE.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect());
+    let n = t.len() / 3;
+    let x = ((bt - IR_PALETTE_BT0) / IR_PALETTE_STEP).clamp(0.0, (n - 1) as f32);
+    let (i0, f) = (x as usize, x - (x as usize) as f32);
+    let i1 = (i0 + 1).min(n - 1);
+    [0, 1, 2].map(|c| t[3 * i0 + c] * (1.0 - f) + t[3 * i1 + c] * f)
+}
+
+#[inline(always)]
+fn unit_to_u8(x: f32) -> u8 {
+    (x.clamp(0.0, 1.0) * 255.0 + 0.5) as u8
+}
+
+/// day_night of the app (ingest/satellite.py day_night): by day the visible (sun-corrected, capped, gamma 0.75) with the cold cloud
+/// in the blue band, by night the 10.5 um from navy to white with low cloud (10.5 - 3.8 um) in light blue; day weight linear in the
+/// zenith angle from 95 (night) to 80 degrees (day). None where a channel is missing.
+#[inline]
+fn eval_day_night(vis: f32, bt105: f32, bt38: f32, cos_z: f64) -> Option<[u8; 3]> {
+    const LOW_CLOUD: [f32; 3] = [0.66, 0.80, 1.0];
+    const NIGHT_LO: [f32; 3] = [0.10, 0.14, 0.30];
+    const NIGHT_HI: [f32; 3] = [0.92, 0.94, 1.0];
+    if !(vis.is_finite() && bt105.is_finite() && bt38.is_finite() && cos_z.is_finite()) {
+        return None;
+    }
+    let sza = cos_z.clamp(-1.0, 1.0).acos().to_degrees() as f32;
+    let cos = (cos_z as f32).max(0.12); // cos(min(sza, 84 degrees)), floored at 0.12 (cos 84 = 0.1045 is below it)
+    let v = (vis / 100.0 / cos).clamp(0.0, 1.0).powf(0.75);
+    let cold = ((323.0 - bt105) / (323.0 - 203.0)).clamp(0.0, 1.0);
+    let t = ((290.0 - bt105) / (290.0 - 215.0)).clamp(0.0, 1.0);
+    // water cloud: emissivity at 3.8 um < 1 makes 10.5 - 3.8 > 0 at night; only warm tops
+    let w = ((bt105 - bt38 - 0.8) / 2.5).clamp(0.0, 1.0) * ((bt105 - 250.0) / 8.0).clamp(0.0, 1.0);
+    let wd = ((95.0 - sza) / 15.0).clamp(0.0, 1.0);
+    let day = [v, 0.93 * v, (0.25 * v + 0.85 * cold).clamp(0.0, 1.0)];
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let night = (NIGHT_LO[c] * (1.0 - t) + NIGHT_HI[c] * t) * (1.0 - w) + LOW_CLOUD[c] * w;
+        out[c] = unit_to_u8(day[c] * wd + night * (1.0 - wd));
+    }
+    Some(out)
+}
+
+/// satpy's ir_sandwich_with_night_colorized_ir_clouds: the colorized 10.5 um times the sun-corrected (not reduced) VIS0.6 / 100
+/// (capped at 1) by day, the colorized 10.5 um alone by night, day weight linear in cos(zenith) from 88 to 78 degrees. A missing
+/// visible leaves the night part only (as satpy's DayNightCompositor does); a missing 10.5 um leaves nothing.
+#[inline]
+fn eval_ir_sandwich(vis: f32, bt105: f32, cos_z: f64) -> Option<[u8; 3]> {
+    if !(bt105.is_finite() && cos_z.is_finite()) {
+        return None;
+    }
+    let rgb = ir_palette(bt105);
+    let lum = if vis.is_finite() { Some((vis * sunz_factor(cos_z) / 100.0).min(1.0)) } else { None };
+    let (lo, hi) = (deg2rad(78.0).cos(), deg2rad(88.0).cos());
+    let w = (((cos_z - hi) / (lo - hi)).clamp(0.0, 1.0)) as f32;
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let day = lum.map_or(0.0, |l| (rgb[c] * l).clamp(0.0, 1.0));
+        out[c] = unit_to_u8(day * w + rgb[c] * (1.0 - w));
+    }
+    Some(out)
 }
 
 #[inline]
@@ -712,8 +817,25 @@ fn stretch_u8(v: f32, min: f32, max: f32, inv_gamma: f32) -> u8 {
 // ---------------------------------------------------------------------------
 struct Slot {
     key: String,
+    /// Earliest sensing start of the files that are there ("YYYYMMDDhhmmss"): for a partial slot (some chunks only) later than the cycle's start.
     start: Option<String>,
+    /// Start of the 10-minute repeat cycle, from its number in the file names (cycle n of the day starts at (n - 1) x 10 min): what
+    /// satpy calls the data's start time.
+    nominal: Option<String>,
     files: Vec<PathBuf>,
+}
+
+/// "YYYYMMDDhhmmss" of the start of repeat cycle `cycle` (1-144) of day `day` ("YYYYMMDD").
+fn cycle_start(day: &str, cycle: &str) -> Option<String> {
+    if !is_digits(day, 8) || !is_digits(cycle, 4) {
+        return None;
+    }
+    let n: u32 = cycle.parse().ok()?;
+    if !(1..=144).contains(&n) {
+        return None;
+    }
+    let m = (n - 1) * 10;
+    Some(format!("{day}{:02}{:02}00", m / 60, m % 60))
 }
 
 fn is_digits(s: &str, n: usize) -> bool {
@@ -778,7 +900,7 @@ fn discover_slots(inputs: &[PathBuf]) -> Res<Vec<Slot>> {
             (Some(s), _) => s.clone(),
             _ => "unknown".to_string(),
         };
-        let slot = groups.entry(key.clone()).or_insert_with(|| Slot { key, start: None, files: vec![] });
+        let slot = groups.entry(key.clone()).or_insert_with(|| Slot { key, start: None, nominal: None, files: vec![] });
         if let Some(s) = &start {
             if slot.start.as_ref().map_or(true, |cur| s < cur) {
                 slot.start = Some(s.clone());
@@ -787,6 +909,9 @@ fn discover_slots(inputs: &[PathBuf]) -> Res<Vec<Slot>> {
         slot.files.push(f);
     }
     let mut slots: Vec<Slot> = groups.into_values().collect();
+    for sl in slots.iter_mut() {
+        sl.nominal = sl.key.split_once('_').and_then(|(d, c)| cycle_start(d, c));
+    }
     slots.sort_by(|a, b| a.start.cmp(&b.start).then_with(|| a.key.cmp(&b.key)));
     Ok(slots)
 }
@@ -2028,13 +2153,15 @@ fn describe_file(p: &Path) -> Res<String> {
 // ---------------------------------------------------------------------------
 // Sun position, solar-zenith correction, day/night weight
 // ---------------------------------------------------------------------------
-/// Sun geometry for one instant (NOAA general solar position formulas, ~0.1 degree accuracy).
+/// Sun geometry for one instant: declination and Greenwich hour angle (sidereal time - right ascension), computed as
+/// pyorbital does (and so satpy: its `sunz_corrected` and day/night blends): ~0.01 degree. The NOAA series used before differed
+/// from it by up to 0.5 degree in zenith angle, which `1/cos(zenith)` turns into 10 % of a reflectance near the terminator.
 #[derive(Clone, Copy, Debug)]
 struct Sun {
     sin_decl: f64,
     cos_decl: f64,
-    /// UTC minutes after midnight plus the equation of time.
-    t_min: f64,
+    /// Greenwich mean sidereal time minus the sun's right ascension (radians).
+    gha: f64,
 }
 
 /// Days since 1970-01-01 for a proleptic Gregorian date.
@@ -2056,28 +2183,37 @@ impl Sun {
         let n = |a: usize, b: usize| stamp[a..b].parse::<i64>().ok();
         let (y, mo, d, hh, mi, ss) = (n(0, 4)?, n(4, 6)?, n(6, 8)?, n(8, 10)?, n(10, 12)?, n(12, 14)?);
         let secs = days_from_civil(y, mo, d) as f64 * 86400.0 + (hh * 3600 + mi * 60 + ss) as f64 + offset_s;
-        let days = (secs / 86400.0).floor();
-        let sod = secs - days * 86400.0; // seconds of day
-        // Day of year (0-based) of the shifted instant.
-        let mut yy = y + 1;
-        while days_from_civil(yy, 1, 1) as f64 > days {
-            yy -= 1;
-        }
-        let doy0 = days - days_from_civil(yy, 1, 1) as f64;
-        let ylen = (days_from_civil(yy + 1, 1, 1) - days_from_civil(yy, 1, 1)) as f64;
-        let hour = sod / 3600.0;
-        let g = 2.0 * PI / ylen * (doy0 + (hour - 12.0) / 24.0);
-        let eqtime = 229.18
-            * (0.000075 + 0.001868 * g.cos() - 0.032077 * g.sin() - 0.014615 * (2.0 * g).cos() - 0.040849 * (2.0 * g).sin());
-        let decl = 0.006918 - 0.399912 * g.cos() + 0.070257 * g.sin() - 0.006758 * (2.0 * g).cos() + 0.000907 * (2.0 * g).sin()
-            - 0.002697 * (3.0 * g).cos()
-            + 0.00148 * (3.0 * g).sin();
-        Some(Sun { sin_decl: decl.sin(), cos_decl: decl.cos(), t_min: sod / 60.0 + eqtime })
+        // days since 2000-01-01 12:00 UTC, and in Julian centuries
+        let days = (secs - (days_from_civil(2000, 1, 1) as f64 * 86400.0 + 43200.0)) / 86400.0;
+        let jc = days / 36525.0;
+        // Greenwich mean sidereal time (AIAA 2006-6753)
+        let theta = 67310.54841 + jc * (876600.0 * 3600.0 + 8640184.812866 + jc * (0.093104 - jc * 6.2 * 10e-6));
+        let gmst = deg2rad(theta / 240.0).rem_euclid(2.0 * PI);
+        // ecliptic longitude of the sun
+        let m = deg2rad(357.52910 + 35999.05030 * jc - 0.0001559 * jc * jc - 0.00000048 * jc * jc * jc);
+        let l0 = 280.46645 + 36000.76983 * jc + 0.0003032 * jc * jc;
+        let dl = (1.914600 - 0.004817 * jc - 0.000014 * jc * jc) * m.sin()
+            + (0.019993 - 0.000101 * jc) * (2.0 * m).sin()
+            + 0.000290 * (3.0 * m).sin();
+        let eclon = deg2rad(l0 + dl);
+        let eps = deg2rad(23.0 + 26.0 / 60.0 + 21.448 / 3600.0 - (46.8150 * jc + 0.00059 * jc * jc - 0.001813 * jc * jc * jc) / 3600.0);
+        let (x, yy, z) = (eclon.cos(), eps.cos() * eclon.sin(), eps.sin() * eclon.sin());
+        let r = (1.0 - z * z).sqrt();
+        let decl = z.atan2(r);
+        let ra = 2.0 * yy.atan2(x + r);
+        Some(Sun { sin_decl: decl.sin(), cos_decl: decl.cos(), gha: gmst - ra })
+    }
+    /// Azimuth of the sun (degrees, 0..360) at a point, as pyorbital's `get_alt_az` (what satpy's angles use).
+    fn azimuth(&self, lon: f64, lat: f64) -> f64 {
+        let h = deg2rad(lon) + self.gha;
+        let lat = deg2rad(lat);
+        let az = (-h.sin()).atan2(lat.cos() * self.sin_decl / self.cos_decl - lat.sin() * h.cos());
+        rad2deg(az).rem_euclid(360.0)
     }
     /// cos(hour angle) at a longitude.
     #[inline]
     fn cos_ha(&self, lon: f64) -> f64 {
-        deg2rad((self.t_min + 4.0 * lon) / 4.0 - 180.0).cos()
+        (deg2rad(lon) + self.gha).cos()
     }
     #[inline]
     fn cos_sza(&self, lon: f64, lat: f64) -> f64 {
@@ -2105,6 +2241,106 @@ fn sunz_factor(cos_z: f64) -> f32 {
     (grad / limit_cos) as f32
 }
 
+// ---------------------------------------------------------------------------
+// Rayleigh correction: satpy's `rayleigh_corrected` modifier (pyspectral, us-standard atmosphere, aerosol type rayleigh_only)
+// ---------------------------------------------------------------------------
+/// Pyspectral's table at the effective wavelength of FCI vis_04, vis_05 and vis_06 (444.3, 507.1, 635.6 nm), f32 little endian, reflectance
+/// as a fraction: [band][sun zenith secant 1.00 + 0.25 i (96)][azimuth difference 10 i degrees (19)][satellite zenith secant 1.00 + 0.25 i (9)]
+/// (research/experiments/make_rayleigh_table.py).
+const RAYLEIGH_FCI: &[u8] = include_bytes!("rayleigh_fci.bin");
+const RAY_NS: usize = 96;
+const RAY_NA: usize = 19;
+const RAY_NZ: usize = 9;
+
+fn rayleigh_table() -> &'static Vec<f32> {
+    static T: std::sync::OnceLock<Vec<f32>> = std::sync::OnceLock::new();
+    T.get_or_init(|| RAYLEIGH_FCI.chunks_exact(4).map(|b| f32::from_le_bytes([b[0], b[1], b[2], b[3]])).collect())
+}
+
+/// The channels the correction applies to, and their band in the table.
+fn rayleigh_band(ch: &str) -> Option<usize> {
+    match ch {
+        "vis_04" => Some(0),
+        "vis_05" => Some(1),
+        "vis_06" => Some(2),
+        _ => None,
+    }
+}
+
+/// Position on the WGS84 ellipsoid in km (x towards lon 0, as pyorbital's `observer_position` without the sidereal time).
+fn ecef_km(lon_deg: f64, lat_deg: f64, alt_km: f64) -> [f64; 3] {
+    const A: f64 = 6378.137;
+    const F: f64 = 1.0 / 298.257223563;
+    let (lon, lat) = (deg2rad(lon_deg), deg2rad(lat_deg));
+    let (sl, cl) = lat.sin_cos();
+    let c = 1.0 / (1.0 + F * (F - 2.0) * sl * sl).sqrt();
+    let sq = c * (1.0 - F) * (1.0 - F);
+    let achcp = (A * c + alt_km) * cl;
+    [achcp * lon.cos(), achcp * lon.sin(), (A * sq + alt_km) * sl]
+}
+
+/// Azimuth (degrees from north, clockwise, 0..360) and zenith angle of the satellite seen from a point on the ground
+/// (pyorbital's `get_observer_look`, which satpy's angles use). `sat` = ecef_km of the satellite.
+fn sat_look(sat: &[f64; 3], lon_deg: f64, lat_deg: f64) -> (f64, f64) {
+    let o = ecef_km(lon_deg, lat_deg, 0.0);
+    let (rx, ry, rz) = (sat[0] - o[0], sat[1] - o[1], sat[2] - o[2]);
+    let (lon, lat) = (deg2rad(lon_deg), deg2rad(lat_deg));
+    let ((sin_lat, cos_lat), (sin_t, cos_t)) = (lat.sin_cos(), lon.sin_cos());
+    let top_s = sin_lat * cos_t * rx + sin_lat * sin_t * ry - cos_lat * rz;
+    let top_e = -sin_t * rx + cos_t * ry;
+    let top_z = cos_lat * cos_t * rx + cos_lat * sin_t * ry + sin_lat * rz;
+    let az = (-top_e).atan2(top_s) + PI;
+    let rg = (rx * rx + ry * ry + rz * rz).sqrt();
+    let el = (top_z / rg).min(1.0).asin();
+    (rad2deg(az.rem_euclid(2.0 * PI)), 90.0 - rad2deg(el))
+}
+
+/// Rayleigh reflectance (percent) from the table for the sun and satellite zenith angles and the relative azimuth (all degrees), trilinear in
+/// (sun secant, 180 - azimuth difference, satellite secant) like pyspectral (angles clipped to the table, NaN as 0).
+fn rayleigh_reflectance(band: usize, sunz: f64, satz: f64, relazi: f64) -> f32 {
+    let clip = |z: f64, secmax: f64| if z.is_finite() { z.clamp(0.0, rad2deg((1.0 / secmax).acos())) } else { 0.0 };
+    let fs = ((1.0 / deg2rad(clip(sunz, 24.75)).cos()) - 1.0) / 0.25;
+    let fz = ((1.0 / deg2rad(clip(satz, 3.0)).cos()) - 1.0) / 0.25;
+    let fa = (180.0 - relazi) / 10.0;
+    let split = |f: f64, n: usize| {
+        let i = (f.floor().max(0.0) as usize).min(n - 2);
+        (i, (f - i as f64) as f32)
+    };
+    let ((is, ws), (ia, wa), (iz, wz)) = (split(fs, RAY_NS), split(fa, RAY_NA), split(fz, RAY_NZ));
+    let t = &rayleigh_table()[band * RAY_NS * RAY_NA * RAY_NZ..];
+    let at = |a: usize, b: usize, c: usize| t[(a * RAY_NA + b) * RAY_NZ + c];
+    let lerp = |a: f32, b: f32, w: f32| a * (1.0 - w) + b * w;
+    let plane = |i: usize| {
+        let row = |j: usize| lerp(at(i, j, iz), at(i, j, iz + 1), wz);
+        lerp(row(ia), row(ia + 1), wa)
+    };
+    100.0 * lerp(plane(is), plane(is + 1), ws)
+}
+
+/// What satpy does with the table's value for a reflectance (percent) `v`, given the 0.64 um reflectance `red` (percent): relaxed where cloudy, clipped
+/// to 0..100, and subtracted.
+#[inline(always)]
+fn rayleigh_correct(v: f32, ray: f32, red: f32) -> f32 {
+    let r = if red < 20.0 { ray } else { (1.0 - (red - 20.0) / 80.0) * ray };
+    v - r.clamp(0.0, 100.0)
+}
+
+/// Reflectance multiplier of satpy's `sunz_reduced` modifier (SunZenithReducer: limit 80, max_sza 90, strength 1.3): 1 up to 80 degrees,
+/// falling to 0 at 90 degrees. Satpy's visible composites (cloud_type, true_color, ...) apply it after `sunz_corrected`.
+#[inline]
+fn sunz_reduction(cos_z: f64) -> f32 {
+    const LIMIT: f64 = 80.0;
+    const MAX_SZA: f64 = 90.0;
+    const STRENGTH: f64 = 1.3;
+    if !cos_z.is_finite() {
+        return 0.0;
+    }
+    let sza = cos_z.clamp(-1.0, 1.0).acos().to_degrees();
+    let r = ((sza - LIMIT) / (MAX_SZA - LIMIT)).clamp(0.0, 1.0);
+    let r = 1.0 - (r + 1.0).log2();
+    (r.powf(STRENGTH) / (r.powf(STRENGTH) + (1.0 - r).powf(STRENGTH))) as f32
+}
+
 /// Weight of the day composite: 1 for SZA <= lo, 0 for SZA >= hi, linear in cos(SZA) between.
 #[inline]
 fn day_weight(cos_z: f64, cos_lo: f64, cos_hi: f64) -> f64 {
@@ -2123,6 +2359,8 @@ enum Job {
     Blend(&'static Recipe, &'static Recipe),
     /// One calibrated channel as float32 (K or %).
     Channel(&'static str),
+    /// A per-pixel formula of channels and the sun (SPECIALS).
+    Special(&'static SpecialDef),
 }
 impl Job {
     fn name(&self) -> String {
@@ -2130,6 +2368,7 @@ impl Job {
             Job::Rgb(r) => r.name.to_string(),
             Job::Blend(d, n) => format!("{}+{}", d.name, n.name),
             Job::Channel(c) => c.to_string(),
+            Job::Special(d) => d.name.to_string(),
         }
     }
     fn channels(&self) -> Vec<&'static str> {
@@ -2141,6 +2380,7 @@ impl Job {
                 v
             }
             Job::Channel(c) => vec![*c],
+            Job::Special(d) => d.channels.to_vec(),
         }
     }
 }
@@ -2150,6 +2390,11 @@ struct RenderOpts {
     mode: Resample,
     /// Apply the solar-zenith correction to VIS/NIR reflectances.
     sunz: bool,
+    /// With `sunz`: also satpy's `sunz_reduced` (sunz_reduction).
+    reduce: bool,
+    /// With `sunz`: satpy's `rayleigh_corrected` of vis_04, vis_05, vis_06 (after the sun correction, before `reduce`), for a satellite at
+    /// (longitude, latitude in degrees, altitude in m).
+    rayleigh: Option<[f64; 3]>,
     /// Day/night transition, SZA in degrees (fully day below .0, fully night above .1).
     twilight: (f64, f64),
 }
@@ -2221,6 +2466,13 @@ struct RowScratch {
     gc: Vec<f64>,
     vis: Vec<bool>,
     fac: Vec<f32>,
+    /// sunz_reduced factor (1 unless `reduce`)
+    facr: Vec<f32>,
+    lon: Vec<f64>,
+    lat: Vec<f64>,
+    /// Rayleigh table value (percent) per table band (vis_04, vis_05, vis_06)
+    ray: Vec<Vec<f32>>,
+    red: Vec<f32>,
     idx: Vec<Vec<i64>>,
     wts: Vec<Vec<f64>>,
     val: Vec<Vec<f32>>,
@@ -2289,6 +2541,18 @@ fn render_many(
                 let n = resolve(n, &mut names, &mut grid_of)?;
                 (1, d, n, 0)
             }
+            Job::Special(def) => {
+                if o.sunz {
+                    return Err(format!("{}: --sunz / --sunz-reduce do not combine with it (it applies its own sun correction)", def.name));
+                }
+                need_sun = true;
+                // the channels' indices go in the three `a` fields, in the order of def.channels (the last one repeats)
+                let mut d = [TermI { kind: 0, a: 0, b: 0, func: Func::SnowBlue, min: 0.0, max: 0.0, ig: 1.0 }; 3];
+                for k in 0..3 {
+                    d[k].a = chan_index(def.channels[k.min(def.channels.len() - 1)], &mut names, &mut grid_of)?;
+                }
+                (3, d, d, if def.special == Special::DayNight { 0 } else { 1 })
+            }
             Job::Channel(c) => {
                 let k = chan_index(c, &mut names, &mut grid_of)?;
                 let d = [TermI { kind: 0, a: 0, b: 0, func: Func::SnowBlue, min: 0.0, max: 0.0, ig: 1.0 }; 3];
@@ -2296,6 +2560,7 @@ fn render_many(
             }
         });
     }
+    let need_sun = need_sun || o.rayleigh.is_some();
     let sun = if need_sun {
         Some(sun.ok_or("--sunz / --night need the slot time, which is read from the EUMETSAT file names")?)
     } else {
@@ -2322,6 +2587,16 @@ fn render_many(
     let (w, h) = (out.width, out.height);
     let geos_out = out.proj == Proj::Geos;
     let sunz = o.sunz;
+    let reduce = o.reduce;
+    let rayleigh = o.rayleigh.is_some();
+    let sat_xyz = o.rayleigh.map(|p| ecef_km(p[0], p[1], p[2] / 1000.0)).unwrap_or([0.0; 3]);
+    // table band of every channel in the plan, and the plan's vis_06 (the reference of the relaxation)
+    let ray_band: Vec<Option<usize>> = names.iter().map(|n| if rayleigh { rayleigh_band(n) } else { None }).collect();
+    let k06 = names.iter().position(|n| *n == "vis_06");
+    let mut ray_used = [false; 3];
+    for b in ray_band.iter().flatten() {
+        ray_used[*b] = true;
+    }
     let bilinear = o.mode == Resample::Bilinear;
     let (cols, cos_ha): (Vec<ColTrig>, Vec<f64>) = if geos_out {
         (vec![], vec![])
@@ -2360,6 +2635,11 @@ fn render_many(
         gc: vec![f64::NAN; w],
         vis: vec![false; w],
         fac: vec![1.0; w],
+        facr: vec![1.0; w],
+        lon: vec![f64::NAN; if rayleigh { w } else { 0 }],
+        lat: vec![f64::NAN; if rayleigh { w } else { 0 }],
+        ray: vec![vec![0.0; if rayleigh { w } else { 0 }]; 3],
+        red: vec![0.0; if rayleigh { w } else { 0 }],
         idx: vec![vec![-1i64; if bilinear { 4 * w } else { w }]; ng],
         wts: if bilinear { vec![vec![0.0; 4 * w]; ng] } else { vec![] },
         val: vec![vec![0.0f32; w]; nch],
@@ -2376,7 +2656,13 @@ fn render_many(
             if let Some(sn) = sun {
                 for i in 0..w {
                     match p.scan_to_lonlat(s.gx[i], y) {
-                        Some((lon, lat)) => s.gc[i] = sn.cos_sza(lon, lat),
+                        Some((lon, lat)) => {
+                            s.gc[i] = sn.cos_sza(lon, lat);
+                            if rayleigh {
+                                s.lon[i] = lon;
+                                s.lat[i] = lat;
+                            }
+                        }
                         None => s.vis[i] = false,
                     }
                 }
@@ -2399,12 +2685,38 @@ fn render_many(
                 for i in 0..w {
                     s.gc[i] = sin_lat * sn.sin_decl + cos_lat * sn.cos_decl * cos_ha[i];
                 }
+                if rayleigh {
+                    for i in 0..w {
+                        s.lon[i] = out.lon_of_col(i);
+                        s.lat[i] = lat;
+                    }
+                }
             }
         }
         if sunz {
             for i in 0..w {
                 if s.vis[i] {
                     s.fac[i] = sunz_factor(s.gc[i]);
+                    s.facr[i] = if reduce { sunz_reduction(s.gc[i]) } else { 1.0 };
+                }
+            }
+        }
+        if rayleigh {
+            // the table's reflectance (percent) from the sun and satellite angles, for the bands the plan has
+            let sn = sun.expect("the sun is needed for --rayleigh");
+            for i in 0..w {
+                if !s.vis[i] {
+                    continue;
+                }
+                let (lon, lat) = (s.lon[i], s.lat[i]);
+                let (sata, satz) = sat_look(&sat_xyz, lon, lat);
+                let d = (sn.azimuth(lon, lat) - sata).abs();
+                let rel = d.min(360.0 - d);
+                let sunz_deg = rad2deg(s.gc[i].clamp(-1.0, 1.0).acos());
+                for b in 0..3 {
+                    if ray_used[b] {
+                        s.ray[b][i] = rayleigh_reflectance(b, sunz_deg, satz, rel);
+                    }
                 }
             }
         }
@@ -2447,6 +2759,28 @@ fn render_many(
                 }
             }
         }
+        // 3b. Rayleigh correction of the sun-corrected reflectance, relaxed by the sun-corrected 0.64 um one; then satpy's sunz_reduced
+        if rayleigh {
+            if let Some(k6) = k06 {
+                s.red.copy_from_slice(&s.val[k6]);
+            }
+            for k in 0..nch {
+                if let Some(b) = ray_band[k] {
+                    for i in 0..w {
+                        s.val[k][i] = rayleigh_correct(s.val[k][i], s.ray[b][i], s.red[i]);
+                    }
+                }
+            }
+        }
+        if reduce {
+            for k in 0..nch {
+                if refl[k] {
+                    for i in 0..w {
+                        s.val[k][i] *= s.facr[i];
+                    }
+                }
+            }
+        }
         // 4. products
         for (jb, pl) in plans.iter().enumerate() {
             if pl.0 == 2 {
@@ -2462,6 +2796,18 @@ fn render_many(
             }
             let row = unsafe { std::slice::from_raw_parts_mut(bases[jb].1 .0.add(j * w * 4), w * 4) };
             let put = |row: &mut [u8], i: usize, c: [u8; 3]| row[4 * i..4 * i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            if pl.0 == 3 {
+                let (v0, v1, v2) = (&s.val[pl.1[0].a], &s.val[pl.1[1].a], &s.val[pl.1[2].a]);
+                for i in 0..w {
+                    if s.vis[i] {
+                        let c = if pl.3 == 0 { eval_day_night(v0[i], v1[i], v2[i], s.gc[i]) } else { eval_ir_sandwich(v0[i], v1[i], s.gc[i]) };
+                        if let Some(c) = c {
+                            put(row, i, c);
+                        }
+                    }
+                }
+                continue;
+            }
             if pl.0 == 0 {
                 for i in 0..w {
                     if s.vis[i] {
@@ -3477,8 +3823,14 @@ Render options:
   --format png|tif             PNG (default) or GeoTIFF
   --world-file                 with PNG: also write .pgw + .png.aux.xml (CRS for GDAL/QGIS)
   --sunz                       solar-zenith correction of VIS/NIR reflectance (1/cos SZA)
+  --rayleigh                   with --sunz: satpy's rayleigh_corrected on vis_04, vis_05, vis_06 (pyspectral table, us-standard); needs the satellite
+                               position: --sat-pos LON,LAT,ALT_M (default 0,0,35786400)
+  --sunz-reduce                --sunz plus satpy's `sunz_reduced` (signal falls to 0 between 80 and 90 degrees)
   --night NAME                 blend daytime composites into composite NAME on the night side
   --twilight LO,HI             day/night transition, solar zenith angle in degrees (default: 85,88)
+  --sun-offset SECONDS         time of the sun position, seconds after the reference time (default: 300; satpy uses 0)
+  --sun-ref nominal|start      reference time: the cycle's nominal start (satpy's; from the cycle number) or the earliest sensing start of the files
+                               there are (default; later for a partial slot)
   --coastlines[=COLOR]         draw coastlines (Natural Earth; default yellow)
   --borders[=COLOR]            draw country borders (default white)
   --grid[=STEP]                lat/lon grid every STEP degrees (default 10); --grid-color COLOR
@@ -3540,10 +3892,12 @@ fn parse_jobs(comp_arg: &str, night: Option<&str>) -> Res<Vec<Job>> {
     for part in comp_arg.split(',').map(str::trim).filter(|p| !p.is_empty()) {
         if let Some(r) = find_recipe(part) {
             jobs.push(Job::Rgb(r));
+        } else if let Some(d) = find_special(part) {
+            jobs.push(Job::Special(d));
         } else if let Some(c) = ALL_CHANNELS.iter().find(|c| **c == norm_name(part)) {
             jobs.push(Job::Channel(c));
         } else {
-            let names: Vec<&str> = RECIPES.iter().map(|r| r.name).collect();
+            let names: Vec<&str> = RECIPES.iter().map(|r| r.name).chain(SPECIALS.iter().map(|d| d.name)).collect();
             return Err(format!(
                 "unknown composite {part:?}; available: {} (or a channel: {})",
                 names.join(", "),
@@ -3573,7 +3927,7 @@ fn parse_jobs(comp_arg: &str, night: Option<&str>) -> Res<Vec<Job>> {
 }
 
 /// Every channel the products need, each once, in first-use order.
-fn job_channels(jobs: &[Job]) -> Vec<&'static str> {
+fn job_channels(jobs: &[Job], rayleigh: bool) -> Vec<&'static str> {
     let mut channels: Vec<&'static str> = Vec::new();
     for j in jobs {
         for ch in j.channels() {
@@ -3581,6 +3935,10 @@ fn job_channels(jobs: &[Job]) -> Vec<&'static str> {
                 channels.push(ch);
             }
         }
+    }
+    // the Rayleigh correction relaxes by the 0.64 um reflectance
+    if rayleigh && channels.iter().any(|c| rayleigh_band(c).is_some()) && !channels.contains(&"vis_06") {
+        channels.push("vis_06");
     }
     channels
 }
@@ -3793,6 +4151,10 @@ struct RenderArgs {
     fmt: Format,
     world: bool,
     ropts: RenderOpts,
+    /// Seconds after the slot start at which the sun is computed (--sun-offset; default 300 = mid-slot).
+    sun_offset: f64,
+    /// Compute the sun from the cycle's nominal start (--sun-ref nominal) instead of the earliest sensing start.
+    sun_nominal: bool,
     tpl: String,
     cm: CompressMode,
     seq_start: usize,
@@ -3818,8 +4180,13 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
     let mut fmt = Format::Png;
     let mut world = false;
     let mut sunz = false;
+    let mut reduce = false;
+    let mut rayleigh_on = false;
+    let mut sat_pos = [0.0f64, 0.0, 35_786_400.0];
     let mut night: Option<String> = None;
     let mut twilight = (85.0, 88.0);
+    let mut sun_offset = 300.0f64;
+    let mut sun_nominal = false;
     let mut resample = Resample::Nearest;
     let mut tpl = "{seq}_{composite}_{timestamp}_{west}_{south}_{east}_{north}.png".to_string();
     let mut max_pixels: usize = 150_000_000;
@@ -3866,6 +4233,14 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
             world = true;
         } else if a == "--sunz" {
             sunz = true;
+        } else if a == "--rayleigh" {
+            rayleigh_on = true;
+        } else if is_flag(a, "--sat-pos") {
+            let v = parse_list(&take_val(a, args, &mut i)?, 3, "--sat-pos needs LON,LAT,ALT_M: the satellite's position in degrees and metres")?;
+            sat_pos = [v[0], v[1], v[2]];
+        } else if a == "--sunz-reduce" {
+            sunz = true;
+            reduce = true;
         } else if is_flag(a, "--night") {
             night = Some(take_val(a, args, &mut i)?);
         } else if is_flag(a, "--twilight") {
@@ -3874,6 +4249,15 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
                 return Err("--twilight: LO must be smaller than HI".into());
             }
             twilight = (v[0], v[1]);
+        } else if is_flag(a, "--sun-offset") {
+            let v = take_val(a, args, &mut i)?;
+            sun_offset = v.parse::<f64>().map_err(|_| "--sun-offset needs a number of seconds after the slot start".to_string())?;
+        } else if is_flag(a, "--sun-ref") {
+            sun_nominal = match norm_name(&take_val(a, args, &mut i)?).as_str() {
+                "nominal" => true,
+                "start" => false,
+                _ => return Err("--sun-ref needs nominal or start".into()),
+            };
         } else if is_flag(a, "--resample") {
             resample = match norm_name(&take_val(a, args, &mut i)?).as_str() {
                 "nearest" => Resample::Nearest,
@@ -3997,6 +4381,11 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
     let bbox = bbox_s.as_deref().map(parse_bbox).transpose()?;
     let spec = GridSpec::new(proj, res, bbox, max_pixels)?;
 
+    if rayleigh_on && !sunz {
+        return Err("--rayleigh needs --sunz (it corrects the sun-corrected reflectance)".into());
+    }
+    let rayleigh = if rayleigh_on { Some(sat_pos) } else { None };
+
     Ok(RenderArgs {
         jobs,
         inputs,
@@ -4004,7 +4393,9 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
         spec,
         fmt,
         world,
-        ropts: RenderOpts { mode: resample, sunz, twilight },
+        ropts: RenderOpts { mode: resample, sunz, reduce, rayleigh, twilight },
+        sun_offset,
+        sun_nominal,
         tpl,
         cm,
         seq_start,
@@ -4044,7 +4435,7 @@ fn execute_render(ra: &RenderArgs) -> Res<Vec<PathBuf>> {
     let slots = discover_slots(&ra.inputs)?;
     let out_dir = &ra.out_dir;
     fs::create_dir_all(out_dir).map_err(|e| format!("{}: {e}", out_dir.display()))?;
-    let channels = job_channels(jobs);
+    let channels = job_channels(jobs, ra.ropts.rayleigh.is_some());
     let size = ra.spec.fixed.map_or("geostationary grid".to_string(), |g| format!("{}x{} px", g.width, g.height));
     note!(
         "{}: {} slot(s), channels {:?}, output {} ({})",
@@ -4109,7 +4500,7 @@ fn execute_render(ra: &RenderArgs) -> Res<Vec<PathBuf>> {
             .map_err(|e| format!("loading slot {} ({} files): {e}", slot.key, slot.files.len()))?;
         let read_s = t0.elapsed().as_secs_f64();
         let og = ra.spec.slot_grid(&params, &grids)?;
-        let sun = slot.start.as_deref().and_then(|s| Sun::at(s, 300.0)); // mid-slot: start + 5 min
+        let sun = (if ra.sun_nominal { slot.nominal.as_deref() } else { slot.start.as_deref() }).and_then(|s| Sun::at(s, ra.sun_offset)); // default mid-slot: start + 5 min
         let overlay = ra.overlay.build(&og)?;
         let time_txt = pretty_time(&slot.start);
 
@@ -4120,7 +4511,7 @@ fn execute_render(ra: &RenderArgs) -> Res<Vec<PathBuf>> {
         let px_bytes = og.width * og.height * 4;
         for (k, (job, path)) in jobs.iter().zip(&paths).enumerate() {
             if k == g_hi {
-                let needs_sun = |j: &Job| sun.is_none() && (ra.ropts.sunz || matches!(j, Job::Blend(..)));
+                let needs_sun = |j: &Job| sun.is_none() && (ra.ropts.sunz || matches!(j, Job::Blend(..) | Job::Special(_)));
                 g_lo = k;
                 g_hi = k + 1;
                 let mut bytes = px_bytes;
@@ -4210,13 +4601,13 @@ fn render_in_memory(ra: &RenderArgs) -> Res<SlotImages> {
         return Err(format!("the inputs hold {} slots ({}); render one slot at a time", slots.len(), keys.join(", ")));
     }
     let slot = slots.pop().unwrap();
-    let channels = job_channels(&ra.jobs);
+    let channels = job_channels(&ra.jobs, ra.ropts.rayleigh.is_some());
     let (params, grids, stats) = ra
         .spec
         .load(&slot.files, &channels, ra.flip_x, ra.crop, ra.hrfi)
         .map_err(|e| format!("loading slot {} ({} files): {e}", slot.key, slot.files.len()))?;
     let og = ra.spec.slot_grid(&params, &grids)?;
-    let sun = slot.start.as_deref().and_then(|s| Sun::at(s, 300.0));
+    let sun = (if ra.sun_nominal { slot.nominal.as_deref() } else { slot.start.as_deref() }).and_then(|s| Sun::at(s, ra.sun_offset));
     let ts = format_timestamp(&slot.start, &slot.key);
     let overlay = ra.overlay.build(&og)?;
     let time_txt = pretty_time(&slot.start);
@@ -4284,6 +4675,9 @@ pub fn cli_main(args: Vec<String>) -> i32 {
         "recipes" => {
             for r in RECIPES {
                 println!("{:<20}{}", r.name, r.desc);
+            }
+            for d in SPECIALS {
+                println!("{:<20}{}", d.name, d.desc);
             }
             Ok(())
         }
@@ -4575,7 +4969,7 @@ mod tests {
         OutGrid::create([-5.0, -5.0, 5.0, 5.0], 100_000.0).unwrap()
     }
     fn render_rgba(p: &Geos, out: &OutGrid, r: &'static Recipe, ch: &HashMap<&'static str, Grid>, m: Resample) -> Res<Vec<u8>> {
-        let o = RenderOpts { mode: m, sunz: false, twilight: (85.0, 88.0) };
+        let o = RenderOpts { mode: m, sunz: false, reduce: false, rayleigh: None, twilight: (85.0, 88.0) };
         match render(p, out, &Job::Rgb(r), ch, &o, None)? {
             Image::Rgba(v) => Ok(v),
             Image::Gray(_) => unreachable!(),
@@ -4692,7 +5086,7 @@ mod tests {
         let ch: HashMap<&'static str, Grid> = [("ir_105", g)].into_iter().collect();
         let p = Geos::mtg();
         let og = OutGrid::geostationary(&p, None, None, &ch).unwrap();
-        let o = RenderOpts { mode: Resample::Nearest, sunz: false, twilight: (85.0, 88.0) };
+        let o = RenderOpts { mode: Resample::Nearest, sunz: false, reduce: false, rayleigh: None, twilight: (85.0, 88.0) };
         let Image::Gray(v) = render(&p, &og, &Job::Channel("ir_105"), &ch, &o, None).unwrap() else { panic!() };
         assert_eq!(v, ch["ir_105"].data);
     }
@@ -4726,8 +5120,53 @@ mod tests {
         // Offset crosses midnight and the year boundary.
         let y = Sun::at("20261231235500", 600.0).unwrap();
         let j = Sun::at("20270101000500", 0.0).unwrap();
-        assert!((y.t_min - j.t_min).abs() < 1e-6 && (y.sin_decl - j.sin_decl).abs() < 1e-9);
+        assert!((y.gha - j.gha).abs() < 1e-6 && (y.sin_decl - j.sin_decl).abs() < 1e-9);
         assert!(Sun::at("2026", 0.0).is_none());
+    }
+
+    #[test]
+    fn rayleigh_pieces() {
+        // table corner: sun and satellite at the zenith, azimuth difference 0 (the table is read at 180 - 0 = the last azimuth node)
+        let t = rayleigh_table();
+        let want = 100.0 * t[2 * RAY_NS * RAY_NA * RAY_NZ + (0 * RAY_NA + 18) * RAY_NZ + 0];
+        assert!((rayleigh_reflectance(2, 0.0, 0.0, 0.0) - want).abs() < 1e-4);
+        // more path at a low sun: more Rayleigh reflectance; blue more than red
+        assert!(rayleigh_reflectance(2, 70.0, 20.0, 90.0) > rayleigh_reflectance(2, 30.0, 20.0, 90.0));
+        assert!(rayleigh_reflectance(0, 50.0, 20.0, 90.0) > rayleigh_reflectance(2, 50.0, 20.0, 90.0));
+        assert_eq!(rayleigh_reflectance(1, f64::NAN, f64::NAN, 10.0), rayleigh_reflectance(1, 0.0, 0.0, 10.0));
+        // the satellite is overhead at the sub-satellite point and lower in the sky towards the north
+        let sat = ecef_km(0.0, 0.0, 35786.4);
+        assert!(sat_look(&sat, 0.0, 0.0).1 < 0.01);
+        let (az, z) = sat_look(&sat, 0.0, 50.0);
+        assert!((az - 180.0).abs() < 0.5 && z > 55.0 && z < 62.0, "az {az} z {z}");
+        // relaxed under cloud: nothing taken off at a reflectance of 100 %
+        assert_eq!(rayleigh_correct(50.0, 3.0, 10.0), 47.0);
+        assert_eq!(rayleigh_correct(100.0, 3.0, 100.0), 100.0);
+        // the sun in the south at noon over Greenwich in December
+        let sun = Sun::at("20261221120000", 0.0).unwrap();
+        let az = sun.azimuth(0.0, 50.0);
+        assert!((az - 180.0).abs() < 3.0, "sun azimuth {az}");
+    }
+
+    #[test]
+    fn special_composites() {
+        // the palette: grey above 253 K, the end values clamp
+        let g = ir_palette(300.0);
+        assert!((g[0] - g[1]).abs() < 1e-5 && (g[1] - g[2]).abs() < 1e-5);
+        assert_eq!(ir_palette(100.0), ir_palette(170.0));
+        assert_eq!(ir_palette(400.0), ir_palette(330.0));
+        // day_night at night: cold cloud lighter than warm ground; missing channel: nothing
+        let cold = eval_day_night(0.0, 220.0, 220.0, -0.5).unwrap();
+        let warm = eval_day_night(0.0, 285.0, 285.0, -0.5).unwrap();
+        assert!(cold[0] > warm[0]);
+        assert!(eval_day_night(f32::NAN, 220.0, 220.0, -0.5).is_none());
+        // ir_sandwich: the palette alone at night, times the (capped) visible by day, black by day without the visible
+        let rgb = ir_palette(230.0);
+        let night = [unit_to_u8(rgb[0]), unit_to_u8(rgb[1]), unit_to_u8(rgb[2])];
+        assert_eq!(eval_ir_sandwich(50.0, 230.0, -0.5).unwrap(), night);
+        assert_eq!(eval_ir_sandwich(100.0, 230.0, 0.8).unwrap(), night);
+        assert_eq!(eval_ir_sandwich(f32::NAN, 230.0, 0.8).unwrap(), [0, 0, 0]);
+        assert!(eval_ir_sandwich(50.0, f32::NAN, 0.8).is_none());
     }
 
     #[test]
@@ -4752,7 +5191,7 @@ mod tests {
         let out = OutGrid::create([-60.0, -5.0, 60.0, 5.0], 200_000.0).unwrap();
         // 06:00 UTC equinox: east of ~0E is day, west is night.
         let sun = Sun::at("20260320060000", 0.0).unwrap();
-        let o = RenderOpts { mode: Resample::Nearest, sunz: false, twilight: (85.0, 88.0) };
+        let o = RenderOpts { mode: Resample::Nearest, sunz: false, reduce: false, rayleigh: None, twilight: (85.0, 88.0) };
         let job = Job::Blend(find_recipe("natural_color").unwrap(), find_recipe("dust").unwrap());
         let Image::Rgba(b) = render(&p, &out, &job, &ch, &o, Some(&sun)).unwrap() else { panic!() };
         let row = out.height / 2;
@@ -4770,7 +5209,7 @@ mod tests {
         let p = Geos::mtg();
         let out = OutGrid::latlon([-60.0, -1.0, 60.0, 1.0], 1.0).unwrap();
         let sun = Sun::at("20260320120000", 0.0).unwrap();
-        let o = RenderOpts { mode: Resample::Nearest, sunz: true, twilight: (85.0, 88.0) };
+        let o = RenderOpts { mode: Resample::Nearest, sunz: true, reduce: false, rayleigh: None, twilight: (85.0, 88.0) };
         let Image::Gray(v) = render(&p, &out, &Job::Channel("vis_06"), &ch, &o, Some(&sun)).unwrap() else { panic!() };
         let row = out.height / 2;
         let (centre, edge) = (v[row * out.width + out.width / 2], v[row * out.width + 2]);

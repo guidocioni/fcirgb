@@ -326,8 +326,13 @@ def _common_args(
     res: Union[float, str, None] = None,
     resample: str = "nearest",
     sunz: bool = False,
+    sunz_reduce: bool = False,
+    rayleigh: bool = False,
+    sat_pos: Optional[Sequence[float]] = None,
     night: Optional[str] = None,
     twilight: Optional[Sequence[float]] = None,
+    sun_offset: Optional[float] = None,
+    sun_ref: Optional[str] = None,
     coastlines: Union[bool, Color] = False,
     borders: Union[bool, Color] = False,
     grid: Union[bool, float] = False,
@@ -349,12 +354,22 @@ def _common_args(
         a.append("--bbox=" + _nums(bbox, 4, "bbox"))
     if res is not None:
         a.append(f"--res={res}")  # number = km; "2.5km", "0.05deg", "native"
-    if sunz:
+    if sunz_reduce:
+        a.append("--sunz-reduce")
+    elif sunz:
         a.append("--sunz")
+    if rayleigh:
+        a.append("--rayleigh")
+    if sat_pos is not None:
+        a.append("--sat-pos=" + _nums(sat_pos, 3, "sat_pos"))
     if night:
         a.append(f"--night={night}")
     if twilight is not None:
         a.append("--twilight=" + _nums(twilight, 2, "twilight"))
+    if sun_offset is not None:
+        a.append(f"--sun-offset={sun_offset}")
+    if sun_ref is not None:
+        a.append(f"--sun-ref={sun_ref}")
     for flag, v in (("--coastlines", coastlines), ("--borders", borders)):
         if v is True:
             a.append(flag)
