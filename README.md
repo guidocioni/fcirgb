@@ -20,6 +20,8 @@ One binary, written in Rust: no Python, no satpy, no server needed. The same eng
 * **Python:** `fcirgb.render()` gives NumPy arrays with their georeferencing, pixel-identical to the CLI's files; Bokeh examples included.
 * **Input:** FDHSI (1 km / 2 km) and HRFI (500 m / 1 km) files.
 
+**Platforms:** Linux (x86_64, aarch64) and macOS (Apple Silicon). Windows is not supported natively; use WSL.
+
 ```bash
 fcirgb render dust ./slot -o out/
 ```
