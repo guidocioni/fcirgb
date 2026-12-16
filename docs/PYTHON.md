@@ -18,6 +18,8 @@ scene["ir_105"].data      # float32 (H, W)    brightness temperature in K, NaN =
 scene.grid.crs            # 'EPSG:3857'
 ```
 
+Download the html and see the full showcase: https://zenodo.org/records/25285206
+
 ---
 
 ## Contents
