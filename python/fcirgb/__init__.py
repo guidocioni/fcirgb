@@ -333,6 +333,8 @@ def _common_args(
     twilight: Optional[Sequence[float]] = None,
     sun_offset: Optional[float] = None,
     sun_ref: Optional[str] = None,
+    shift: Optional[Sequence[float]] = None,
+    extent: Optional[Sequence[float]] = None,
     coastlines: Union[bool, Color] = False,
     borders: Union[bool, Color] = False,
     grid: Union[bool, float] = False,
@@ -370,6 +372,10 @@ def _common_args(
         a.append(f"--sun-offset={sun_offset}")
     if sun_ref is not None:
         a.append(f"--sun-ref={sun_ref}")
+    if shift is not None:
+        a.append("--shift=" + _nums(shift, 2, "shift"))
+    if extent is not None:
+        a.append("--geos-extent=" + _nums(extent, 4, "extent"))
     for flag, v in (("--coastlines", coastlines), ("--borders", borders)):
         if v is True:
             a.append(flag)

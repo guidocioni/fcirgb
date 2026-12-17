@@ -1612,6 +1612,150 @@ struct SendPtr(*mut f32);
 unsafe impl Send for SendPtr {}
 unsafe impl Sync for SendPtr {}
 
+// ---------------------------------------------------------------------------
+// Rigid shift of a channel (the image jitter correction of the better_forecast app): a cubic B-spline at the channel's own pixel
+// size, the maths of scipy.ndimage.shift(order=3, mode="nearest"): edge padding of SPLINE_PAD samples, mirrored prefilter
+// ---------------------------------------------------------------------------
+const SPLINE_POLE: f64 = -0.267_949_192_431_122_7; // sqrt(3) - 2
+const SPLINE_PAD: usize = 12; // the prefilter decays by 0.27 per sample
+
+/// Cubic B-spline coefficients of the samples `s`, in place (mirrored ends).
+fn spline_prefilter(s: &mut [f64]) {
+    let n = s.len();
+    let z = SPLINE_POLE;
+    let lambda = (1.0 - z) * (1.0 - 1.0 / z);
+    for v in s.iter_mut() {
+        *v *= lambda;
+    }
+    let (mut acc, mut zk) = (0.0, 1.0);
+    for v in s.iter().take(n.min(40)) {
+        acc += zk * v;
+        zk *= z;
+    }
+    s[0] = acc;
+    for i in 1..n {
+        s[i] += z * s[i - 1];
+    }
+    s[n - 1] = z / (z * z - 1.0) * (s[n - 1] + z * s[n - 2]);
+    for i in (0..n - 1).rev() {
+        s[i] = z * (s[i + 1] - s[i]);
+    }
+}
+
+/// `line` with its content moved by `s` samples (out[j] = spline(j - s)); `buf` is scratch space.
+fn spline_shift_line(line: &mut [f32], s: f64, buf: &mut Vec<f64>) {
+    let n = line.len();
+    let m = n + 2 * SPLINE_PAD;
+    buf.clear();
+    buf.extend((0..m).map(|i| line[i.saturating_sub(SPLINE_PAD).min(n - 1)] as f64));
+    spline_prefilter(buf);
+    let p = SPLINE_PAD as f64 - s;
+    let base = p.floor();
+    let t = p - base;
+    let w = [(1.0 - t).powi(3) / 6.0, (3.0 * t * t * t - 6.0 * t * t + 4.0) / 6.0, (-3.0 * t * t * t + 3.0 * t * t + 3.0 * t + 1.0) / 6.0, t * t * t / 6.0];
+    let base = base as isize;
+    for (j, out) in line.iter_mut().enumerate() {
+        let b = j as isize + base;
+        let mut acc = 0.0;
+        for (k, wk) in w.iter().enumerate() {
+            acc += wk * buf[(b + k as isize - 1).clamp(0, m as isize - 1) as usize];
+        }
+        *out = acc as f32;
+    }
+}
+
+/// Empty pixels take the previous valid value of their row (the first valid one at the start): a NaN would spread over the
+/// whole line in the recursive filter.
+fn fill_row(row: &mut [f32]) {
+    let mut last = f32::NAN;
+    for v in row.iter_mut() {
+        if v.is_finite() {
+            last = *v;
+        } else if last.is_finite() {
+            *v = last;
+        }
+    }
+    match row.iter().copied().find(|v| v.is_finite()) {
+        Some(first) => {
+            for v in row.iter_mut() {
+                if v.is_finite() {
+                    break;
+                }
+                *v = first;
+            }
+        }
+        None => row.fill(0.0),
+    }
+}
+
+/// Moves the content of the channel back by (`drow_m`, `dcol_m`) metres, rows down and columns east: the image's offset from
+/// where it usually is (out(x, y) = in(x + dcol, y - drow)), at the channel's own pixel size. Pixels without data stay empty:
+/// where the (linearly shifted) mask of empty pixels exceeds 1 %. `h` converts the grid's scan angles to metres (the satellite's
+/// height; 1 for a grid already in metres).
+fn shift_grid(g: &mut Grid, drow_m: f64, dcol_m: f64, h: f64) {
+    let (sy, sx) = (drow_m / (g.dy * h), -dcol_m / (g.dx * h)); // in pixels: out[i] = in[i - s]
+    let (nr, nc) = (g.nrows, g.ncols);
+    if (sy.abs() < 1e-9 && sx.abs() < 1e-9) || nr < 2 || nc < 2 {
+        return;
+    }
+    let bad: Vec<u8> = g.data.iter().map(|v| !v.is_finite() as u8).collect();
+    let any_bad = bad.iter().any(|&b| b != 0);
+    g.data.par_chunks_mut(nc).for_each_init(Vec::new, |buf, row| {
+        if any_bad {
+            fill_row(row);
+        }
+        if sx.abs() >= 1e-9 {
+            spline_shift_line(row, sx, buf);
+        }
+    });
+    if sy.abs() >= 1e-9 {
+        const COLS: usize = 16; // columns gathered together (cache lines)
+        let ptr = SendPtr(g.data.as_mut_ptr());
+        (0..nc.div_ceil(COLS)).into_par_iter().for_each_init(|| (Vec::<f32>::new(), Vec::<f64>::new()), |(blk, buf), b| {
+            let ptr = ptr; // the whole struct (it is Send), not just its pointer field
+            let c0 = b * COLS;
+            let w = COLS.min(nc - c0);
+            blk.resize(w * nr, 0.0);
+            // SAFETY: this task reads and writes only its own columns c0..c0 + w.
+            for r in 0..nr {
+                for c in 0..w {
+                    blk[c * nr + r] = unsafe { *ptr.0.add(r * nc + c0 + c) };
+                }
+            }
+            for c in 0..w {
+                spline_shift_line(&mut blk[c * nr..(c + 1) * nr], sy, buf);
+            }
+            for r in 0..nr {
+                for c in 0..w {
+                    unsafe { *ptr.0.add(r * nc + c0 + c) = blk[c * nr + r] };
+                }
+            }
+        });
+    }
+    if any_bad {
+        let split = |u: f64| (u.floor() as isize, u - u.floor());
+        let ((oy, ty), (ox, tx)) = (split(-sy), split(-sx));
+        let (wy, wx) = ([1.0 - ty, ty], [1.0 - tx, tx]);
+        g.data.par_chunks_mut(nc).enumerate().for_each(|(i, row)| {
+            for (j, v) in row.iter_mut().enumerate() {
+                let mut acc = 0.0;
+                for (a, wa) in wy.iter().enumerate() {
+                    let r = (i as isize + oy + a as isize).clamp(0, nr as isize - 1) as usize;
+                    for (b, wb) in wx.iter().enumerate() {
+                        let c = (j as isize + ox + b as isize).clamp(0, nc as isize - 1) as usize;
+                        if bad[r * nc + c] != 0 {
+                            acc += wa * wb;
+                        }
+                    }
+                }
+                if acc > 0.01 {
+                    *v = f32::NAN;
+                }
+            }
+        });
+    }
+}
+
 /// One HDF5 chunk (or row block) to read. `rs..re` x `cs..ce` is the part of it (relative to
 /// r0/c0) that falls inside the channel's cropped grid and is written there.
 struct Task {
@@ -3828,6 +3972,9 @@ Render options:
   --sunz-reduce                --sunz plus satpy's `sunz_reduced` (signal falls to 0 between 80 and 90 degrees)
   --night NAME                 blend daytime composites into composite NAME on the night side
   --twilight LO,HI             day/night transition, solar zenith angle in degrees (default: 85,88)
+  --shift DROW,DCOL            move every channel back by DROW metres (rows down) and DCOL metres (columns east): the image's offset from where it
+                               usually is; cubic spline at each channel's own pixel size (the jitter correction of the better_forecast app)
+  --geos-extent XMIN,YMIN,XMAX,YMAX  --proj geos: the grid is exactly this rectangle (geostationary metres) at --res km (no --bbox)
   --sun-offset SECONDS         time of the sun position, seconds after the reference time (default: 300; satpy uses 0)
   --sun-ref nominal|start      reference time: the cycle's nominal start (satpy's; from the cycle number) or the earliest sensing start of the files
                                there are (default; later for a partial slot)
@@ -3957,18 +4104,31 @@ struct GridSpec {
     proj: Proj,
     res: ResSpec,
     bbox: Option<[f64; 4]>,
+    /// Geos only: the output grid is exactly this rectangle (xmin, ymin, xmax, ymax in geostationary metres) at `res` km.
+    extent: Option<[f64; 4]>,
     /// The Merc / LatLon grid; None for geos, whose grid follows the source pixels of each slot.
     fixed: Option<OutGrid>,
     max_pixels: usize,
 }
 
 impl GridSpec {
-    fn new(proj: Proj, res: Option<ResSpec>, bbox: Option<[f64; 4]>, max_pixels: usize) -> Res<Self> {
+    fn new(proj: Proj, res: Option<ResSpec>, bbox: Option<[f64; 4]>, extent: Option<[f64; 4]>, max_pixels: usize) -> Res<Self> {
         let res = match res {
             Some(r) => r,
             None if proj == Proj::Geos => ResSpec::Native,
             None => ResSpec::Km(4.0),
         };
+        if extent.is_some() {
+            if proj != Proj::Geos {
+                return Err("--geos-extent is only for --proj geos".into());
+            }
+            if bbox.is_some() {
+                return Err("--geos-extent and --bbox cannot be combined".into());
+            }
+            if !matches!(res, ResSpec::Km(_)) {
+                return Err("--geos-extent needs --res in km".into());
+            }
+        }
         let bbox = match bbox {
             Some(b) => Some(b),
             None if proj == Proj::Geos => None,
@@ -3988,7 +4148,7 @@ impl GridSpec {
             (Proj::LatLon, ResSpec::Km(k)) => Some(OutGrid::latlon(bbox.unwrap(), k / KM_PER_DEG)?),
             (Proj::LatLon, ResSpec::Deg(d)) => Some(OutGrid::latlon(bbox.unwrap(), d)?),
         };
-        let spec = GridSpec { proj, res, bbox, fixed, max_pixels };
+        let spec = GridSpec { proj, res, bbox, extent, fixed, max_pixels };
         if let Some(g) = &spec.fixed {
             spec.check_size(g)?;
         }
@@ -4037,10 +4197,16 @@ impl GridSpec {
     ) -> Res<(Geos, HashMap<&'static str, Grid>, LoadStats)> {
         let fixed_cull = |p: &Geos| compute_scan_window(p, self.fixed.as_ref().expect("fixed grid"));
         let bbox_cull = |p: &Geos| self.bbox_window(p);
+        // the extent plus 24 pixels of 500 m all round (the spline of --shift needs them; a few more rows are cheap)
+        let extent_cull = |p: &Geos| {
+            let e = self.extent.expect("extent");
+            ScanWindow { any: true, xmin: e[0] / p.h, xmax: e[2] / p.h, ymin: e[1] / p.h, ymax: e[3] / p.h, margin: 24.0 * 500.0 / p.h }
+        };
         let cull: Option<&dyn Fn(&Geos) -> ScanWindow> = match (crop, &self.fixed, self.bbox) {
             (false, _, _) => None,
             (true, Some(_), _) => Some(&fixed_cull),
             (true, None, Some(_)) => Some(&bbox_cull),
+            (true, None, None) if self.extent.is_some() => Some(&extent_cull),
             (true, None, None) => None,
         };
         load_slot(files, channels, flip_x, cull, hrfi)
@@ -4049,6 +4215,14 @@ impl GridSpec {
     /// The output grid of a loaded slot (geos grids follow the slot's source pixels).
     fn slot_grid(&self, params: &Geos, grids: &HashMap<&'static str, Grid>) -> Res<OutGrid> {
         if let Some(g) = self.fixed {
+            return Ok(g);
+        }
+        if let (Some(e), ResSpec::Km(k)) = (self.extent, self.res) {
+            let h = params.h;
+            let size = |lo: f64, hi: f64| (((hi - lo) / (k * 1000.0)).round() as usize).max(1);
+            let g = OutGrid { proj: Proj::Geos, x_min: e[0] / h, y_max: e[3] / h, res_x: k * 1000.0 / h, res_y: k * 1000.0 / h,
+                              width: size(e[0], e[2]), height: size(e[1], e[3]), geos: *params };
+            self.check_size(&g)?;
             return Ok(g);
         }
         let win = match self.bbox {
@@ -4155,6 +4329,8 @@ struct RenderArgs {
     sun_offset: f64,
     /// Compute the sun from the cycle's nominal start (--sun-ref nominal) instead of the earliest sensing start.
     sun_nominal: bool,
+    /// Move every channel back by (rows down, columns east) metres before sampling (--shift).
+    shift: Option<[f64; 2]>,
     tpl: String,
     cm: CompressMode,
     seq_start: usize,
@@ -4187,6 +4363,8 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
     let mut twilight = (85.0, 88.0);
     let mut sun_offset = 300.0f64;
     let mut sun_nominal = false;
+    let mut shift: Option<[f64; 2]> = None;
+    let mut extent: Option<[f64; 4]> = None;
     let mut resample = Resample::Nearest;
     let mut tpl = "{seq}_{composite}_{timestamp}_{west}_{south}_{east}_{north}.png".to_string();
     let mut max_pixels: usize = 150_000_000;
@@ -4252,6 +4430,15 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
         } else if is_flag(a, "--sun-offset") {
             let v = take_val(a, args, &mut i)?;
             sun_offset = v.parse::<f64>().map_err(|_| "--sun-offset needs a number of seconds after the slot start".to_string())?;
+        } else if is_flag(a, "--shift") {
+            let v = parse_list(&take_val(a, args, &mut i)?, 2, "--shift needs DROW,DCOL: metres, rows down and columns east")?;
+            shift = Some([v[0], v[1]]);
+        } else if is_flag(a, "--geos-extent") {
+            let v = parse_list(&take_val(a, args, &mut i)?, 4, "--geos-extent needs XMIN,YMIN,XMAX,YMAX in geostationary metres")?;
+            if !(v[0] < v[2] && v[1] < v[3]) {
+                return Err("--geos-extent: XMIN < XMAX and YMIN < YMAX".into());
+            }
+            extent = Some([v[0], v[1], v[2], v[3]]);
         } else if is_flag(a, "--sun-ref") {
             sun_nominal = match norm_name(&take_val(a, args, &mut i)?).as_str() {
                 "nominal" => true,
@@ -4379,7 +4566,7 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
     // ---- output grid ----
     let res = res_s.as_deref().map(parse_res).transpose()?;
     let bbox = bbox_s.as_deref().map(parse_bbox).transpose()?;
-    let spec = GridSpec::new(proj, res, bbox, max_pixels)?;
+    let spec = GridSpec::new(proj, res, bbox, extent, max_pixels)?;
 
     if rayleigh_on && !sunz {
         return Err("--rayleigh needs --sunz (it corrects the sun-corrected reflectance)".into());
@@ -4396,6 +4583,7 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
         ropts: RenderOpts { mode: resample, sunz, reduce, rayleigh, twilight },
         sun_offset,
         sun_nominal,
+        shift,
         tpl,
         cm,
         seq_start,
@@ -4494,10 +4682,13 @@ fn execute_render(ra: &RenderArgs) -> Res<Vec<PathBuf>> {
         }
 
         let t0 = Instant::now();
-        let (params, grids, ls) = ra
+        let (params, mut grids, ls) = ra
             .spec
             .load(&slot.files, &channels, ra.flip_x, ra.crop, ra.hrfi)
             .map_err(|e| format!("loading slot {} ({} files): {e}", slot.key, slot.files.len()))?;
+        if let Some([dr, dc]) = ra.shift {
+            grids.values_mut().for_each(|g| shift_grid(g, dr, dc, params.h));
+        }
         let read_s = t0.elapsed().as_secs_f64();
         let og = ra.spec.slot_grid(&params, &grids)?;
         let sun = (if ra.sun_nominal { slot.nominal.as_deref() } else { slot.start.as_deref() }).and_then(|s| Sun::at(s, ra.sun_offset)); // default mid-slot: start + 5 min
@@ -4602,10 +4793,13 @@ fn render_in_memory(ra: &RenderArgs) -> Res<SlotImages> {
     }
     let slot = slots.pop().unwrap();
     let channels = job_channels(&ra.jobs, ra.ropts.rayleigh.is_some());
-    let (params, grids, stats) = ra
+    let (params, mut grids, stats) = ra
         .spec
         .load(&slot.files, &channels, ra.flip_x, ra.crop, ra.hrfi)
         .map_err(|e| format!("loading slot {} ({} files): {e}", slot.key, slot.files.len()))?;
+    if let Some([dr, dc]) = ra.shift {
+        grids.values_mut().for_each(|g| shift_grid(g, dr, dc, params.h));
+    }
     let og = ra.spec.slot_grid(&params, &grids)?;
     let sun = (if ra.sun_nominal { slot.nominal.as_deref() } else { slot.start.as_deref() }).and_then(|s| Sun::at(s, ra.sun_offset));
     let ts = format_timestamp(&slot.start, &slot.key);
@@ -5122,6 +5316,86 @@ mod tests {
         let j = Sun::at("20270101000500", 0.0).unwrap();
         assert!((y.gha - j.gha).abs() < 1e-6 && (y.sin_decl - j.sin_decl).abs() < 1e-9);
         assert!(Sun::at("2026", 0.0).is_none());
+    }
+
+    #[test]
+    fn shift_moves_the_content_like_a_cubic_spline() {
+        // smooth field: after shift_grid the pixel at (x, y) holds f(x + dcol, y - drow)
+        let (nr, nc, d) = (80usize, 120usize, 500.0f64);
+        let f = |x: f64, y: f64| (x / 9000.0).sin() + (y / 7000.0).cos() + 0.3 * (x / 4000.0).sin() * (y / 5000.0).sin();
+        let mut g = Grid { ncols: nc, nrows: nr, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: vec![0.0; nr * nc] };
+        for i in 0..nr {
+            for j in 0..nc {
+                g.data[i * nc + j] = f(j as f64 * d, -(i as f64) * d) as f32;
+            }
+        }
+        let (drow, dcol) = (130.0, -210.0);
+        shift_grid(&mut g, drow, dcol, 1.0);
+        let mut worst = 0.0f64;
+        for i in 15..nr - 15 {
+            for j in 15..nc - 15 {
+                let want = f(j as f64 * d + dcol, -(i as f64) * d - drow);
+                worst = worst.max((g.data[i * nc + j] as f64 - want).abs());
+            }
+        }
+        assert!(worst < 1e-4, "worst error {worst}");
+        // whole pixels: a pure copy
+        let mut h = Grid { ncols: 6, nrows: 4, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: (0..24).map(|v| v as f32).collect() };
+        shift_grid(&mut h, 0.0, d, 1.0); // out(x) = in(x + d): the content comes from one column to the east
+        assert!((h.data[1 * 6 + 2] - 9.0).abs() < 1e-3 && (h.data[2 * 6 + 3] - 16.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn shift_keeps_empty_pixels_empty() {
+        let (nr, nc, d) = (60usize, 90usize, 500.0f64);
+        let mut g = Grid { ncols: nc, nrows: nr, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: vec![1.0; nr * nc] };
+        for i in 30..35 {
+            for j in 50..60 {
+                g.data[i * nc + j] = f32::NAN;
+            }
+        }
+        shift_grid(&mut g, 0.0, 1000.0, 1.0); // two columns west
+        for j in 0..nc {
+            let empty = g.data[32 * nc + j].is_nan();
+            assert_eq!(empty, (48..58).contains(&j), "column {j}");
+        }
+        assert!(g.data[10 * nc + 10].is_finite() && (g.data[10 * nc + 10] - 1.0).abs() < 1e-5);
+    }
+
+    #[test]
+    fn shift_with_empty_pixels_at_the_end_of_rows() {
+        // the limb of the disk: rows that start and end with long runs of empty pixels (the rows at the top of the FCI window)
+        let (nr, nc, d) = (60usize, 11000usize, 500.0f64);
+        let mut g = Grid { ncols: nc, nrows: nr, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: vec![2.0; nr * nc] };
+        for i in 0..40 {
+            for j in (0..1107).chain(8144..nc) {
+                g.data[i * nc + j] = f32::NAN;
+            }
+        }
+        for sh in [(0.0, 120.0), (-65.0, 0.0), (-65.0, 120.0)] {
+            let mut h = Grid { ncols: nc, nrows: nr, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: g.data.clone() };
+            shift_grid(&mut h, sh.0, sh.1, 1.0);
+            for i in 0..nr {
+                let v = h.data[i * nc + 4000];
+                assert!(v.is_finite() && (v - 2.0).abs() < 1e-3, "shift {sh:?} row {i}: {v}");
+            }
+            assert!(h.data[10 * nc + 20].is_nan() && h.data[10 * nc + 9000].is_nan() && h.data[50 * nc + 9000].is_finite());
+        }
+    }
+
+    #[test]
+    fn geos_extent_is_the_grid() {
+        let e = [-2_312_000.0, 2_860_000.0, 3_128_000.0, 5_140_000.0];
+        let spec = GridSpec::new(Proj::Geos, Some(ResSpec::Km(0.5)), None, Some(e), 150_000_000).unwrap();
+        let p = Geos::mtg();
+        let g = spec.slot_grid(&p, &HashMap::new()).unwrap();
+        assert_eq!((g.width, g.height), (10880, 4560));
+        let ex = g.extent();
+        for k in 0..4 {
+            assert!((ex[k] - e[k]).abs() < 1e-3, "edge {k}: {} vs {}", ex[k], e[k]);
+        }
+        assert!(GridSpec::new(Proj::Geos, Some(ResSpec::Km(0.5)), Some([0.0, 0.0, 1.0, 1.0]), Some(e), 1).is_err());
+        assert!(GridSpec::new(Proj::Merc, None, None, Some(e), 1).is_err());
     }
 
     #[test]
