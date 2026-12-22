@@ -689,12 +689,13 @@ fn find_recipe(name: &str) -> Option<&'static Recipe> {
 enum Special {
     DayNight,
     IrSandwich,
+    GeoColor,
 }
 struct SpecialDef {
     name: &'static str,
     desc: &'static str,
     special: Special,
-    /// The channels in the order eval reads them (vis_06, ir_105, [ir_38]).
+    /// The channels in the order eval reads them.
     channels: &'static [&'static str],
 }
 const SPECIALS: &[SpecialDef] = &[
@@ -709,6 +710,12 @@ const SPECIALS: &[SpecialDef] = &[
         desc: "IR sandwich as satpy's ir_sandwich_with_night_colorized_ir_clouds: coloured IR10.5 times sun-corrected VIS0.6 by day, the coloured IR alone by night; blended by solar zenith 78-88 (needs the sun)",
         special: Special::IrSandwich,
         channels: &["vis_06", "ir_105"],
+    },
+    SpecialDef {
+        name: "geo_color",
+        desc: "GeoColor: true colour with NDVI hybrid green by day, high and low clouds over black by night; blended by solar zenith 78-88 (needs --sunz-reduce, --rayleigh and a land mask: Python only)",
+        special: Special::GeoColor,
+        channels: &["vis_04", "vis_05", "vis_06", "vis_08", "ir_105", "ir_38"],
     },
 ];
 fn find_special(name: &str) -> Option<&'static SpecialDef> {
@@ -782,6 +789,58 @@ fn eval_ir_sandwich(vis: f32, bt105: f32, cos_z: f64) -> Option<[u8; 3]> {
         out[c] = unit_to_u8(day * w + rgb[c] * (1.0 - w));
     }
     Some(out)
+}
+
+/// The low clouds of GeoColor's night (light blue).
+const GC_LOW_CLOUD: [f32; 3] = [140.25 / 255.0, 191.25 / 255.0, 249.9 / 255.0];
+
+/// satpy's cira_stretch of a reflectance in percent: logarithmic, 0.0223 -> 0, clipped to 0..1; NaN stays NaN.
+#[inline]
+fn cira_stretch(v: f32) -> f32 {
+    if v.is_nan() {
+        return v;
+    }
+    let log_root = 0.0223f64.log10();
+    let x = (v * 0.01).max(f64::EPSILON as f32).log10();
+    let x = (x as f64 - log_root) as f32;
+    (x / ((1.0 - log_root) * 0.75) as f32).clamp(0.0, 1.0)
+}
+
+/// One GeoColor pixel of the app (ingest/satellite_fcirgb.py). `v04`..`v08` are reflectances in percent with the sun, Rayleigh and
+/// reduction corrections applied; `mean06` is the mean of vis_06 over the pixel's 2 x 2 block (sharpening of the 1 km bands).
+/// By day satpy's `true_color`, by night the high clouds (grey, from 10.5 um and the latitude) over the low ones (10.5 - 3.8 um) over
+/// black; blended linearly in cos(zenith) from 88 to 78 degrees. A pixel without data is black.
+#[inline]
+#[allow(clippy::too_many_arguments)]
+fn eval_geo_color(v04: f32, v05: f32, v06: f32, v08: f32, mean06: f32, bt: f32, bt38: f32, lat: f64, cos_z: f64, land: bool) -> [u8; 3] {
+    // day
+    let n = ((v08 - v06) / (v08 + v06)).clamp(0.0, 1.0);
+    let cube = n * n * n;
+    let rest = 1.0 - n;
+    let ndvi = cube / (cube + rest * rest * rest);
+    let nir = 0.15 + ndvi * (0.05 - 0.15);
+    let green = (1.0 - nir) * v05 + nir * v08;
+    let ratio = v06 / mean06;
+    let ratio = if ratio.is_finite() && ratio >= 0.0 { ratio.min(1.5) } else { 1.0 };
+    let day = [cira_stretch(v06), cira_stretch(green * ratio), cira_stretch(v04 * ratio)];
+    // night
+    let lowest = (210.0 + (lat.abs() as f32 - 30.0) * (20.0 / 30.0)).clamp(210.0, 230.0);
+    let zero = |x: f32| if x.is_nan() { 0.0 } else { x };
+    let high = zero(((300.0 - bt) / (300.0 - lowest)).clamp(0.0, 1.0));
+    let grey = zero(((bt - 310.0) / (190.0 - 310.0)).clamp(0.0, 1.0));
+    let start: f32 = if land { 1.5 } else { 0.0 };
+    let low = if bt >= 230.0 { zero(((bt - bt38 - start) / (4.0 - start)).clamp(0.0, 1.0)) } else { 0.0 };
+    // blend
+    let (lo, hi) = (deg2rad(78.0).cos(), deg2rad(88.0).cos());
+    let w = ((cos_z - hi) / (lo - hi)).clamp(0.0, 1.0);
+    let mut out = [0u8; 3];
+    for c in 0..3 {
+        let night = grey * high + (GC_LOW_CLOUD[c] * low) * (1.0 - high);
+        let night = (night as f64 * (1.0 - w)) as f32;
+        let d = (zero(day[c]) as f64 * w) as f32;
+        out[c] = unit_to_u8(d + night);
+    }
+    out
 }
 
 #[inline]
@@ -2558,7 +2617,7 @@ fn render(
     o: &RenderOpts,
     sun: Option<&Sun>,
 ) -> Res<Image> {
-    Ok(render_many(p, out, std::slice::from_ref(job), chans, o, sun)?.pop().unwrap())
+    Ok(render_many(p, out, std::slice::from_ref(job), chans, o, sun, None)?.pop().unwrap())
 }
 
 // ---------------------------------------------------------------------------
@@ -2630,6 +2689,7 @@ fn render_many(
     chans: &HashMap<&'static str, Grid>,
     o: &RenderOpts,
     sun: Option<&Sun>,
+    land: Option<&[u8]>,
 ) -> Res<Vec<Image>> {
     // ---- plan
     let mut names: Vec<&'static str> = Vec::new();
@@ -2673,6 +2733,7 @@ fn render_many(
     // (kind 0 = Rgb, 1 = Blend, 2 = Channel; day terms; night terms; channel)
     let mut plans: Vec<(u8, [TermI; 3], [TermI; 3], usize)> = Vec::new();
     let mut need_sun = o.sunz;
+    let p_is_not_geos = out.proj != Proj::Geos;
     for job in jobs {
         plans.push(match job {
             Job::Rgb(r) => {
@@ -2684,6 +2745,22 @@ fn render_many(
                 let d = resolve(d, &mut names, &mut grid_of)?;
                 let n = resolve(n, &mut names, &mut grid_of)?;
                 (1, d, n, 0)
+            }
+            Job::Special(def) if def.special == Special::GeoColor => {
+                if !(o.sunz && o.reduce && o.rayleigh.is_some() && o.mode == Resample::Nearest) || p_is_not_geos {
+                    return Err(format!("{}: needs --proj geos, --sunz-reduce, --rayleigh and nearest resampling", def.name));
+                }
+                if land.map_or(true, |m| m.len() != out.width * out.height) {
+                    return Err(format!("{}: needs a land mask of the output's {} x {} pixels", def.name, out.height, out.width));
+                }
+                need_sun = true;
+                // the six channels in the `a` and `b` fields, in the order of def.channels
+                let mut d = [TermI { kind: 0, a: 0, b: 0, func: Func::SnowBlue, min: 0.0, max: 0.0, ig: 1.0 }; 3];
+                for k in 0..3 {
+                    d[k].a = chan_index(def.channels[2 * k], &mut names, &mut grid_of)?;
+                    d[k].b = chan_index(def.channels[2 * k + 1], &mut names, &mut grid_of)?;
+                }
+                (4, d, d, 0)
             }
             Job::Special(def) => {
                 if o.sunz {
@@ -2940,6 +3017,41 @@ fn render_many(
             }
             let row = unsafe { std::slice::from_raw_parts_mut(bases[jb].1 .0.add(j * w * 4), w * 4) };
             let put = |row: &mut [u8], i: usize, c: [u8; 3]| row[4 * i..4 * i + 4].copy_from_slice(&[c[0], c[1], c[2], 255]);
+            if pl.0 == 4 {
+                let t = &pl.1;
+                let (v04, v05, v06) = (&s.val[t[0].a], &s.val[t[0].b], &s.val[t[1].a]);
+                let (v08, bt, bt38) = (&s.val[t[1].b], &s.val[t[2].a], &s.val[t[2].b]);
+                let land = land.expect("checked in the plan");
+                let red = grid_of[t[1].a];
+                let ray6 = ray_band[t[1].a].expect("vis_06 has a Rayleigh table");
+                // vis_06 of the pixel's 2 x 2 block, counted from the window's corner; the neighbours take this pixel's sun and
+                // Rayleigh factors (500 m away)
+                let ys = [out.y_of_row(j & !1), out.y_of_row((j | 1).min(h - 1))];
+                for i in 0..w {
+                    if !s.vis[i] {
+                        continue;
+                    }
+                    let xs = [out.x_of_col(i & !1), out.x_of_col((i | 1).min(w - 1))];
+                    let (mut sum, mut count) = (0.0f32, 0u32);
+                    for &y in &ys {
+                        for &x in &xs {
+                            let q = red.nearest_index(x, y);
+                            if q < 0 {
+                                continue;
+                            }
+                            let raw = red.data[q as usize] * s.fac[i];
+                            let v = rayleigh_correct(raw, s.ray[ray6][i], raw) * s.facr[i];
+                            if v.is_finite() {
+                                sum += v;
+                                count += 1;
+                            }
+                        }
+                    }
+                    let mean06 = sum / count as f32;
+                    put(row, i, eval_geo_color(v04[i], v05[i], v06[i], v08[i], mean06, bt[i], bt38[i], s.lat[i], s.gc[i], land[j * w + i] != 0));
+                }
+                continue;
+            }
             if pl.0 == 3 {
                 let (v0, v1, v2) = (&s.val[pl.1[0].a], &s.val[pl.1[1].a], &s.val[pl.1[2].a]);
                 for i in 0..w {
@@ -4331,6 +4443,8 @@ struct RenderArgs {
     sun_nominal: bool,
     /// Move every channel back by (rows down, columns east) metres before sampling (--shift).
     shift: Option<[f64; 2]>,
+    /// Land (non-zero) / water of every output pixel, row by row, for geo_color (set by the Python bindings; no command line option).
+    land: Option<Vec<u8>>,
     tpl: String,
     cm: CompressMode,
     seq_start: usize,
@@ -4584,6 +4698,7 @@ fn parse_render_args(args: &[String]) -> Res<RenderArgs> {
         sun_offset,
         sun_nominal,
         shift,
+        land: None,
         tpl,
         cm,
         seq_start,
@@ -4711,7 +4826,7 @@ fn execute_render(ra: &RenderArgs) -> Res<Vec<PathBuf>> {
                     g_hi += 1;
                 }
                 let t = Instant::now();
-                group = render_many(&params, &og, &jobs[g_lo..g_hi], &grids, &ra.ropts, sun.as_ref())?.into_iter().map(Some).collect();
+                group = render_many(&params, &og, &jobs[g_lo..g_hi], &grids, &ra.ropts, sun.as_ref(), None)?.into_iter().map(Some).collect();
                 group_s = t.elapsed().as_secs_f64() / (g_hi - g_lo) as f64;
             }
             let r0 = Instant::now() - std::time::Duration::from_secs_f64(group_s);
@@ -4805,7 +4920,7 @@ fn render_in_memory(ra: &RenderArgs) -> Res<SlotImages> {
     let ts = format_timestamp(&slot.start, &slot.key);
     let overlay = ra.overlay.build(&og)?;
     let time_txt = pretty_time(&slot.start);
-    let images = render_many(&params, &og, &ra.jobs, &grids, &ra.ropts, sun.as_ref())?;
+    let images = render_many(&params, &og, &ra.jobs, &grids, &ra.ropts, sun.as_ref(), ra.land.as_deref())?;
     drop(grids);
     let mut products = Vec::with_capacity(images.len());
     for (job, mut img) in ra.jobs.iter().zip(images) {
@@ -5343,6 +5458,26 @@ mod tests {
         let mut h = Grid { ncols: 6, nrows: 4, x0: 0.0, dx: d, y0: 0.0, dy: -d, data: (0..24).map(|v| v as f32).collect() };
         shift_grid(&mut h, 0.0, d, 1.0); // out(x) = in(x + d): the content comes from one column to the east
         assert!((h.data[1 * 6 + 2] - 9.0).abs() < 1e-3 && (h.data[2 * 6 + 3] - 16.0).abs() < 1e-3);
+    }
+
+    #[test]
+    fn geo_color_pixels() {
+        // satpy's cira_stretch: 2.23 % is 0, 100 % is 0.83, nothing below 0, no data stays no data
+        assert!(cira_stretch(2.23).abs() < 1e-3 && (cira_stretch(100.0) - 0.8305).abs() < 1e-3);
+        assert_eq!(cira_stretch(-5.0), 0.0);
+        assert!(cira_stretch(f32::NAN).is_nan());
+        let nan = f32::NAN;
+        // day: a grey surface is grey, whatever the infrared says
+        let day = eval_geo_color(50.0, 50.0, 50.0, 50.0, 50.0, 280.0, 280.0, 45.0, 1.0, true);
+        assert_eq!(day, [unit_to_u8(cira_stretch(50.0)); 3]);
+        // night: a cloud top colder than the threshold is opaque, its grey from the temperature (200 K: 110 / 120)
+        assert_eq!(eval_geo_color(nan, nan, nan, nan, nan, 200.0, nan, 30.0, -1.0, true), [unit_to_u8(110.0 / 120.0); 3]);
+        // night: low cloud is light blue; 1 K of 10.5 - 3.8 um counts over water, not over land
+        assert_eq!(eval_geo_color(nan, nan, nan, nan, nan, 300.0, 295.0, 45.0, -1.0, false), [140, 191, 250]);
+        assert_eq!(eval_geo_color(nan, nan, nan, nan, nan, 300.0, 299.0, 45.0, -1.0, true), [0; 3]);
+        assert!(eval_geo_color(nan, nan, nan, nan, nan, 300.0, 299.0, 45.0, -1.0, false)[2] > 0);
+        // no data at all: black
+        assert_eq!(eval_geo_color(nan, nan, nan, nan, nan, nan, nan, 45.0, 0.5, false), [0; 3]);
     }
 
     #[test]

@@ -462,6 +462,7 @@ def render(
     *,
     slot: Union[int, str, Slot, None] = None,
     verbose: bool = False,
+    land_mask: Optional[np.ndarray] = None,
     **options: Any,
 ) -> Scene:
     """Render one slot into NumPy arrays.
@@ -478,6 +479,8 @@ def render(
         "20260620120000") or a :class:`Slot`. Not needed for a single slot.
     verbose
         Print the CLI's progress lines and notes on stderr.
+    land_mask
+        Boolean (height, width) of the output grid, True over land: needed by ``geo_color``.
     **options
         The ``fcirgb render`` options as keyword arguments:
 
@@ -500,7 +503,7 @@ def render(
     files = _pick_slot(inputs, slot)
     # --format=tif only lifts the CLI's "channels need GeoTIFF" check; nothing is written here.
     args = [_what(what), *_input_list(files), "--format=tif", *_common_args(**options)]
-    return _scene(_fcirgb.render_arrays(args, not verbose))
+    return _scene(_fcirgb.render_arrays(args, not verbose, land_mask))
 
 
 def iter_render(what: Union[str, Sequence[str]], inputs: Inputs, **kwargs: Any) -> Iterator[Scene]:

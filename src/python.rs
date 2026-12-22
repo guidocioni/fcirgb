@@ -66,12 +66,20 @@ fn proj_name(p: Proj) -> &'static str {
 /// Returns a dict: slot, start, timestamp, grid (dict), stats (dict), products (list of dicts with
 /// name, units, data). RGB data is uint8 (height, width, 4), channels float32 (height, width).
 #[pyfunction]
-#[pyo3(signature = (args, quiet = true))]
-fn render_arrays<'py>(py: Python<'py>, args: Vec<String>, quiet: bool) -> PyResult<Bound<'py, PyDict>> {
+#[pyo3(signature = (args, quiet = true, land_mask = None))]
+fn render_arrays<'py>(
+    py: Python<'py>,
+    args: Vec<String>,
+    quiet: bool,
+    land_mask: Option<PyReadonlyArrayDyn<'py, bool>>,
+) -> PyResult<Bound<'py, PyDict>> {
+    // (copied: the GIL is released while rendering)
+    let land: Option<Vec<u8>> = land_mask.map(|m| m.as_array().iter().map(|&b| b as u8).collect());
     let si = py
         .detach(|| {
             locked(quiet, || {
-                let ra = parse_render_args(&args)?;
+                let mut ra = parse_render_args(&args)?;
+                ra.land = land;
                 with_threads(ra.threads, || render_in_memory(&ra))
             })
         })

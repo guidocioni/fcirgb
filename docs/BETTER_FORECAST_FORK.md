@@ -17,9 +17,7 @@ recipes fcirgb behaves as upstream (the one exception is the sun position algori
 | `--geos-extent XMIN,YMIN,XMAX,YMAX` | `extent=(...)` | With `--proj geos --res KM`: the output grid is exactly this rectangle (geostationary metres) instead of following the source pixels, so a fixed window comes out pixel for pixel without cropping, and no pixel outside it is rendered (24 pixels of margin are still read for the spline). Not with `--bbox`. |
 
 satpy's visible composites use `sunz_corrected` (`--sunz`), then `rayleigh_corrected` (`--rayleigh`), then `sunz_reduced`
-(`--sunz-reduce`); `vis_08` gets no Rayleigh correction. GeoColor's day part, for instance:
-`fcirgb.render("vis_04,vis_05,vis_06,vis_08", files, proj="geos", res=0.5, sunz_reduce=True, rayleigh=True, sat_pos=pos, sun_offset=0, sun_ref="nominal")`
-and the rest (NDVI-weighted green, sharpening with the 2 x 2 mean of vis_06, `cira_stretch`) is array maths on the result.
+(`--sunz-reduce`); `vis_08` gets no Rayleigh correction.
 
 ## New composites
 
@@ -28,8 +26,18 @@ and the rest (NDVI-weighted green, sharpening with the 2 x 2 mean of vis_06, `ci
 | `hrv_clouds` | satpy's: R = G = vis_06 (0..100), B = ir_105 inverted (323..203 K). Use `--sunz --sun-ref nominal --sun-offset 0`. |
 | `day_night` | The better_forecast app's own day/night picture (not a satpy composite): sun-corrected VIS0.6 with cold cloud in the blue band by day, IR10.5 navy-to-white with low cloud (10.5 - 3.8 um) by night, blended by the solar zenith angle between 95 and 80 degrees. Needs vis_06, ir_105, ir_38 and the sun. |
 | `ir_sandwich` | satpy's `ir_sandwich_with_night_colorized_ir_clouds`: colorized IR10.5 (satpy's spectral/greys palette) times the sun-corrected VIS0.6 by day, the colorized IR alone by night, blended between 88 and 78 degrees. |
+| `geo_color` | GeoColor as the app draws it. Day: satpy's `true_color` (red vis_06; green from vis_05 and vis_08 weighted by NDVI; blue vis_04; the 1 km bands sharpened by vis_06 over its 2 x 2 mean; `cira_stretch`). Night: high clouds (IR10.5, latitude-dependent threshold) over low clouds (10.5 - 3.8 um, light blue) over black, no Black Marble. Blended between 88 and 78 degrees. **Python only** (needs a land mask). |
 
 `day_night` and `ir_sandwich` are computed per pixel from the channels and the exact sun, and refuse `--sunz` (they apply their own correction).
+
+`geo_color` is per pixel too, but takes the corrected reflectances: it needs the output on the satellite's grid (`proj="geos"`,
+nearest), the corrections and a boolean land mask of the output's shape (True = land, for the low-cloud threshold):
+
+```python
+scene = fcirgb.render("geo_color", files, proj="geos", extent=extent, res=0.5, sunz_reduce=True, rayleigh=True, sat_pos=pos,
+                      sun_ref="nominal", sun_offset=0, land_mask=land)
+rgb = scene["geo_color"].data[..., :3]
+```
 
 ## Sun position
 
